@@ -1,0 +1,2 @@
+# The final blank line dispatches the last event in these recorded SSE streams.
+Tests/iFinderTests/Fixtures/AI/openrouter-*.txt text eol=lf whitespace=-blank-at-eof

@@ -99,6 +99,11 @@ enum SettingsFileSchema {
         case .fileSearchRemovedDefaultPatterns:
             return bind(settings, \.fileSearchRemovedDefaultPatterns)
         case .fileSearchShowInLauncher: return bind(settings, \.fileSearchShowInLauncher)
+        case .fileContentSearchEnabled: return bind(settings, \.fileContentSearchEnabled)
+        case .fileContentModelPath: return bind(settings, \.fileContentModelPath)
+        case .fileContentIndexOnBattery: return bind(settings, \.fileContentIndexOnBattery)
+        case .fileSearchBlurPreviews: return bind(settings, \.fileSearchBlurPreviews)
+        case .fileSearchProjectDirs: return bind(settings, \.fileSearchProjectDirs)
         case .fileSearchCommands: return launcher.commandsBinding(for: key, owner: .fileSearch)
         case .notesEnabled: return bind(settings, \.notesEnabled)
         case .notesRendersMarkdown: return bind(settings, \.notesRendersMarkdown)

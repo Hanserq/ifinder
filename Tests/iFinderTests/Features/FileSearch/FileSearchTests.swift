@@ -99,6 +99,23 @@ extension FileSearchSuite {
         }
 
         @Test(arguments: [
+            ("sunset in video", FileSearchFilter.all, "sunset", FileSearchFilter.video),
+            ("vacation in photos", .all, "vacation", .images),
+            ("in video", .all, "", .video),
+            ("notes in pdf", .all, "notes", .documents),
+            ("sunset in video", .images, "sunset in video", .images),
+            ("plain query", .all, "plain query", .all)
+        ])
+        func naturalTypeHintAppliesOnlyWhenFilterIsAll(
+            _ raw: String, _ explicit: FileSearchFilter,
+            _ expectedQuery: String, _ expectedFilter: FileSearchFilter
+        ) {
+            let resolved = FileSearchQuery.applyingTypeHint(raw, explicitFilter: explicit)
+            #expect(resolved.query == expectedQuery)
+            #expect(resolved.filter == expectedFilter)
+        }
+
+        @Test(arguments: [
             (" ~/.claude \n", "~/.claude"), ("~", "~"), ("/Users/test/My Notes", "/Users/test/My Notes"),
             ("file:///Users/test/My%20Notes/", "/Users/test/My Notes/"),
             ("FILE://LOCALHOST/Users/test", "/Users/test"),

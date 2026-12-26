@@ -14,6 +14,10 @@ final class PalettePanel: NSPanel, AnimatedPanel {
     var onEscape: (() -> Bool)?
     /// Command chords the field editor swallows, plus the ones no main menu handles.
     var onCommandShortcut: ((NSEvent) -> Bool)?
+    /// Bare-Option chords scoped strictly to the palette (e.g. ⌥C for Clipboard History).
+    var onOptionShortcut: ((NSEvent) -> Bool)?
+    /// Bare Space while browsing file search results opens Quick Look instead of inserting a space.
+    var onSpaceQuickLook: (() -> Bool)?
     /// The palette's typing context, handed over each time a field takes focus.
     var onFieldEditorFocused: ((NSTextInputContext) -> Void)?
     /// Inline argument fields use arrows at their text boundaries to continue their focus ring.
@@ -90,6 +94,12 @@ final class PalettePanel: NSPanel, AnimatedPanel {
     private static let menuNavKeys: Set<Int> = [
         kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow,
         kVK_Return, kVK_ANSI_KeypadEnter, kVK_Escape, kVK_Tab
+    ]
+
+    /// Keys that keep result-browsing mode active (e.g., arrowing through File Search results).
+    private static let navigationKeys: Set<Int> = [
+        kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow,
+        kVK_Return, kVK_ANSI_KeypadEnter, kVK_Escape, kVK_Tab, kVK_Space
     ]
 
     /// ⌃N/⌃P/⌃F/⌃B respelled as their arrow, so the arrow handlers serve both spellings.
@@ -180,6 +190,37 @@ final class PalettePanel: NSPanel, AnimatedPanel {
             onHeaderFieldBoundaryArrow?(boundary) == true
         {
             return
+        }
+        // ⌥C opens Clipboard History inside the palette without typing ç.
+        if event.type == .keyDown,
+            !event.isARepeat,
+            paletteState?.menuOpen != true,
+            paletteState?.isComposing != true,
+            fieldEditor?.hasMarkedText() != true,
+            event.modifierFlags.intersection([.command, .option, .control, .shift]) == .option,
+            onOptionShortcut?(event) == true
+        {
+            return
+        }
+        // Space opens Quick Look when navigating results instead of typing into the search bar.
+        if event.type == .keyDown,
+            Int(event.keyCode) == kVK_Space,
+            event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
+            paletteState?.mode == .fileSearch,
+            paletteState?.isBrowsingResults == true,
+            paletteState?.menuOpen != true,
+            paletteState?.isComposing != true,
+            fieldEditor?.hasMarkedText() != true
+        {
+            if event.isARepeat || onSpaceQuickLook?() == true { return }
+        }
+        // Any regular typing key returns focus semantics to search input rather than result browsing.
+        if event.type == .keyDown,
+            paletteState?.isBrowsingResults == true,
+            event.modifierFlags.isDisjoint(with: [.command, .control, .option]),
+            !Self.navigationKeys.contains(Int(event.keyCode))
+        {
+            paletteState?.isBrowsingResults = false
         }
         // The controller owns the chords the field editor or a missing main menu would eat.
         if event.type == .keyDown,

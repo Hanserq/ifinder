@@ -44,6 +44,11 @@ struct MainAppStatus: Codable, Equatable, Sendable {
     var modifierTapsNeedAccessibility = false
     var snippetsNeedAccessibility = false
     var fileIndex: FileIndexer.Status = .off
+    var contentIndex = ContentIndexService.Status()
+    var embeddingModels = EmbeddingModelManager.Status()
+    var nsfwModels = NSFWModelManager.Status()
+    var vaultScanner = NSFWContentScanner.Status()
+    var privateVault = PrivateVaultService.Status()
     var cloudSync = CloudSync()
     var dictationModels = DictationModels()
     var mcpStatuses: [UUID: MCPServerStatus] = [:]

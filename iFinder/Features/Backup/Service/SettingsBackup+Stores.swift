@@ -314,11 +314,7 @@ extension SettingsBackup {
             settings.iconStyle = style
             count += 1
         }
-        // Writing through AppSettings is enough; AppCore's sinks re-project the rest.
-        if let flag = s.fileSearchEnabled {
-            settings.fileSearchEnabled = flag
-            count += 1
-        }
+        // Apply policy before the switch so enabling File Search never crawls an older scope.
         if let scopes = s.fileSearchScopes {
             settings.fileSearchScopes = scopes
             count += 1
@@ -337,6 +333,10 @@ extension SettingsBackup {
         }
         if let flag = s.fileSearchIncludesHiddenFiles {
             settings.fileSearchIncludesHiddenFiles = flag
+            count += 1
+        }
+        if let flag = s.fileSearchEnabled {
+            settings.fileSearchEnabled = flag
             count += 1
         }
         if let flag = s.notesEnabled {

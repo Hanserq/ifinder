@@ -1,12 +1,31 @@
+import AppKit
 import SwiftUI
 
 /// iFinder's own menu-bar item. It carries no feature state, so no feature can hide or reshape it.
 struct MenuBarLabel: View {
     let appName: String
 
+    private static let icon: NSImage? = {
+        guard let image = NSImage(named: "MenuBarIcon")
+            ?? Bundle.main.image(forResource: "MenuBarIcon")
+        else { return nil }
+        let copy = (image.copy() as? NSImage) ?? image
+        copy.size = NSSize(width: 18, height: 18)
+        copy.isTemplate = true
+        return copy
+    }()
+
     var body: some View {
-        Image("MenuBarIcon")
-            .accessibilityLabel(appName)
+        Group {
+            if let icon = Self.icon {
+                Image(nsImage: icon)
+                    .renderingMode(.template)
+                    .interpolation(.high)
+            } else {
+                Image(systemName: "magnifyingglass")
+            }
+        }
+        .accessibilityLabel(appName)
     }
 }
 

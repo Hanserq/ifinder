@@ -25,7 +25,10 @@ public actor SceneEngine {
 
     /// Indexes a local video file URL and returns records alongside actual sampling precision metadata
     /// and any visual embeddings produced by an injected `SceneEmbeddingModel`.
-    public func indexDetailed(video: URL) async throws -> SceneIndexResult {
+    public func indexDetailed(
+        video: URL,
+        onProgress: (@Sendable (_ done: Int, _ total: Int, _ skippedDuplicates: Int) -> Void)? = nil
+    ) async throws -> SceneIndexResult {
         try Task.checkCancellation()
 
         let validated = try await MediaValidator.validateAndLoad(url: video)
@@ -34,19 +37,31 @@ public actor SceneEngine {
 
         let (frames, report) = try await FrameSampler.sampleFrames(
             for: validated,
-            configuration: localConfiguration
+            configuration: localConfiguration,
+            onProgress: onProgress
         ) { bucket, actualMS, image -> (SceneRecord, SceneEmbedding?) in
-            let recognized = try await VisionFrameAnalyzer.analyze(
-                image: image,
-                configuration: localConfiguration
-            )
-            let record = SceneRecord(
-                startMS: bucket.startMS,
-                endMS: bucket.endMS,
-                text: recognized.text,
-                labels: recognized.labels,
-                sampleMS: actualMS
-            )
+            let record: SceneRecord
+            if localConfiguration.skipVisionAnalysis {
+                record = SceneRecord(
+                    startMS: bucket.startMS,
+                    endMS: bucket.endMS,
+                    text: "",
+                    labels: [],
+                    sampleMS: actualMS
+                )
+            } else {
+                let recognized = try await VisionFrameAnalyzer.analyze(
+                    image: image,
+                    configuration: localConfiguration
+                )
+                record = SceneRecord(
+                    startMS: bucket.startMS,
+                    endMS: bucket.endMS,
+                    text: recognized.text,
+                    labels: recognized.labels,
+                    sampleMS: actualMS
+                )
+            }
 
             let embedding: SceneEmbedding?
             if let localEmbedder {
@@ -55,7 +70,8 @@ public actor SceneEngine {
                     embedding = SceneEmbedding(
                         startMS: bucket.startMS,
                         endMS: bucket.endMS,
-                        vector: vector
+                        vector: vector,
+                        sampleMS: actualMS
                     )
                 } else {
                     embedding = nil

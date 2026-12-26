@@ -62,6 +62,16 @@ final class VideoSceneCatalog {
         entries[file.id] = nil
     }
 
+    func forgetPath(_ path: String, isDirectory: Bool) {
+        revision &+= 1
+        if isDirectory {
+            let prefix = path.hasSuffix("/") ? path : path + "/"
+            entries = entries.filter { key, _ in key != path && !key.hasPrefix(prefix) }
+        } else {
+            entries[path] = nil
+        }
+    }
+
     func add(_ file: FileSearchResult) async throws {
         let ticket = revision
         guard allows(file), let before = await Stamp.read(file.url) else { throw Failure.inaccessible }
@@ -98,7 +108,10 @@ final class VideoSceneCatalog {
                 await isCurrent(entry.file) else { continue }
             var result = entry.file
             let sample = entry.records.first { $0.startMS == hit.startMS }?.sampleMS
-            result.moment = .init(startMS: sample ?? hit.startMS, excerpt: hit.excerpt)
+            result.moment = .init(
+                startMS: sample ?? hit.startMS,
+                excerpt: hit.excerpt,
+                source: String(localized: "Scene match"))
             ranked.append((result, hit.score))
         }
         guard ticket == revision, !ranked.isEmpty else { return names }

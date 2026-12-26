@@ -23,7 +23,9 @@ enum CommandCatalog {
 
     /// A query-driven row answers one query, so learning or pinning it would misrank a URL.
     static func isQueryDriven(_ entry: AppEntry) -> Bool {
-        command(for: entry)?.isQueryDriven ?? false
+        entry.id.hasPrefix(WebSuggestService.entryIDPrefix)
+            || LauncherUtilitiesService.isUtilityEntry(entry)
+            || (command(for: entry)?.isQueryDriven ?? false)
     }
 
     /// The row a typed web address earns; unlike a catalog entry, its URL is the real destination.

@@ -14,7 +14,7 @@ extension LauncherSuite {
         // MARK: The commands
 
         @Test func theAlwaysOnCommandsLeadTheDefault() {
-            #expect(Self.defaults == [.clipboardHistory, .searchEmoji, .searchFiles, .searchQuicklinks])
+            #expect(Self.defaults == [.clipboardHistory])
         }
 
         @Test func eightDestinationsAreSupported() {

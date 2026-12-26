@@ -5,12 +5,19 @@ struct FileSearchPreview: View {
 
     @Environment(\.metrics) private var metrics
     let result: FileSearchResult?
+    var blurred: Bool = false
+    var onToggleBlur: (() -> Void)? = nil
+    var onQuickLook: ((FileSearchResult) -> Void)? = nil
 
     var body: some View {
         if let result {
             VStack(alignment: .leading, spacing: 0) {
                 // Sized before the block below it, which then scrolls in whatever is left.
-                FileSearchPreviewStage(result: result)
+                FileSearchPreviewStage(
+                    result: result,
+                    blurred: blurred,
+                    onToggleBlur: onToggleBlur,
+                    onQuickLook: onQuickLook.map { action in { action(result) } })
                     .aspectRatio(Theme.Size.previewAspectRatio, contentMode: .fit)
                     .frame(maxWidth: .infinity)
                     .layoutPriority(1)
@@ -31,6 +38,9 @@ private struct FileSearchPreviewStage: View {
     @Environment(\.metrics) private var metrics
     @Environment(PaletteState.self) private var palette
     let result: FileSearchResult
+    var blurred: Bool = false
+    var onToggleBlur: (() -> Void)? = nil
+    var onQuickLook: (() -> Void)? = nil
 
     private var card: RoundedRectangle {
         RoundedRectangle(cornerRadius: metrics.radius.card, style: .continuous)
@@ -50,9 +60,47 @@ private struct FileSearchPreviewStage: View {
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(.tertiary)
         } else if palette.isVisible {
-            FileSearchSurface(url: result.url, startMS: result.moment?.startMS)
+            let canQuickLook = QuickLookPolicy.supports(result.url, isDirectory: result.isDirectory)
+            FileSearchSurface(
+                url: result.url,
+                startMS: result.moment?.isVideoMoment == true ? result.moment?.startMS : nil,
+                pageNumber: result.moment?.pageNumber,
+                onQuickLook: canQuickLook ? onQuickLook : nil)
+                .blur(radius: blurred ? 20 : 0)
                 .clipShape(card)
                 .overlay(card.strokeBorder(Theme.Colors.cardStroke, lineWidth: 1))
+                .overlay {
+                    if blurred {
+                        Button {
+                            onToggleBlur?()
+                        } label: {
+                            Label("Preview blurred · Click to reveal", systemImage: "eye.slash")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.65), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if canQuickLook, let onQuickLook {
+                        Button(action: onQuickLook) {
+                            Label("Quick Look", systemImage: "eye")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(.regularMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(
+                            result.moment?.isVideoMoment == true
+                                ? "Quick Look at matched timestamp (Space or ⌘Y)"
+                                : "Open in native Quick Look (Space or ⌘Y)")
+                        .padding(8)
+                    }
+                }
         } else {
             Color.clear
         }
@@ -112,14 +160,22 @@ private struct FileSearchInfoSection: View {
     }
 
     private var rows: [InfoRow] {
-        var rows = [
+        var rows: [InfoRow] = []
+        if let moment = result.moment {
+            let label = moment.source ?? String(localized: "Match")
+            rows.append(
+                InfoRow(
+                    label: label,
+                    value: "\(moment.badgeText) · \(moment.excerpt)"))
+        }
+        rows.append(contentsOf: [
             InfoRow(label: String(localized: "Name"), value: result.name),
             InfoRow(label: String(localized: "Where"), value: result.parentPath),
             InfoRow(
                 label: String(localized: "Type"),
                 value: details.typeName
                     ?? (result.isDirectory ? String(localized: "Folder") : String(localized: "File")))
-        ]
+        ])
         if let bytes = details.bytes {
             rows.append(
                 InfoRow(
@@ -152,15 +208,17 @@ private struct FileSearchInfoSection: View {
         let url = result.url
         let isDirectory = result.isDirectory
         let loaded = await Task.detached(priority: .userInitiated) {
-            let values = try? url.resourceValues(forKeys: [
-                .contentTypeKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey
-            ])
-            return Details(
-                typeName: values?.contentType?.localizedDescription.map(Self.sentenceCased),
-                // A folder's own record is a few bytes, which is never what the row means.
-                bytes: isDirectory ? nil : values?.fileSize,
-                created: values?.creationDate,
-                modified: values?.contentModificationDate)
+            FileSearchLocalMedia.withoutMaterializing {
+                let values = try? url.resourceValues(forKeys: [
+                    .contentTypeKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey
+                ])
+                return Details(
+                    typeName: values?.contentType?.localizedDescription.map(Self.sentenceCased),
+                    // A folder's own record is a few bytes, which is never what the row means.
+                    bytes: isDirectory ? nil : values?.fileSize,
+                    created: values?.creationDate,
+                    modified: values?.contentModificationDate)
+            }
         }.value
         guard !Task.isCancelled else { return }
         details = loaded

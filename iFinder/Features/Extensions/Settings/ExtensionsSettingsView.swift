@@ -19,6 +19,8 @@ import SwiftUI
                 }
                 .settingsAnchor(.extensionsExtensions)
 
+                ExtensionStoreNoticeSection()
+
                 if settings.extensionsEnabled {
                     InstalledExtensionsSection()
                     Section {
@@ -38,34 +40,86 @@ import SwiftUI
         }
     }
 
+    private struct ExtensionStoreNoticeSection: View {
+        var body: some View {
+            Section {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text(verbatim: "Native .tcext Extensions")
+                        .font(.subheadline.weight(.medium))
+                    Text(
+                        verbatim: """
+                            iFinder runs local native .tcext bundles only. Raycast Store JS/React \
+                            extensions are not supported without a @raycast/api runtime; use Quicklinks \
+                            for web searches like Google Search.
+                            """
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, Theme.Spacing.xxs)
+            } header: {
+                Text(verbatim: "Extension Runtime")
+            }
+        }
+    }
+
     private struct ExtensionDeveloperModeSection: View {
         @Environment(AppSettings.self) private var settings
+        @Environment(ExtensionCoordinator.self) private var coordinator
+        @State private var installMessage: String?
+        @State private var installFailed = false
 
         var body: some View {
             @Bindable var settings = settings
             Section {
                 Toggle(isOn: $settings.extensionDeveloperMode) {
-                    Text(verbatim: "Run bundles from the developer folder")
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        Text(verbatim: "Allow local unverified bundles")
+                        Text(
+                            verbatim: """
+                                No Apple Developer ID needed. Only lets local native .tcext bundles \
+                                run without signature verification — does not run downloaded Raycast JS extensions.
+                                """
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
                 LabeledContent {
-                    Button {
-                        showFolder()
-                    } label: {
-                        Text(verbatim: "Show in Finder")
+                    HStack(spacing: Theme.Spacing.md) {
+                        Button {
+                            installLocalBundle()
+                        } label: {
+                            Text(verbatim: "Install .tcext…")
+                        }
+                        Button {
+                            showFolder()
+                        } label: {
+                            Text(verbatim: "Show Folder")
+                        }
                     }
                 } label: {
                     Text(verbatim: ExtensionBundle.developerFolder.path)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                if let installMessage {
+                    Label(
+                        installMessage,
+                        systemImage: installFailed ? "exclamationmark.triangle" : "checkmark.circle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(installFailed ? Color.orange : Color.secondary)
+                }
             } header: {
                 Text(verbatim: "Developer Mode")
             } footer: {
                 Text(
                     verbatim: """
-                        Packed .tcext bundles here, or symlinks to them, run without the Store or a \
-                        signature check.
-                        """)
+                        Only install .tcext bundles you trust. Turning Developer Mode on lets iFinder \
+                        skip Developer ID signature verification for bundles inside this folder.
+                        """
+                )
             }
             .settingsEnabled(settings.extensionsEnabled)
 
@@ -82,6 +136,57 @@ import SwiftUI
             let folder = ExtensionBundle.developerFolder
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             NSWorkspace.shared.open(folder)
+        }
+
+        private func installLocalBundle() {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = true
+            panel.allowsMultipleSelection = false
+            panel.treatsFilePackagesAsDirectories = false
+            panel.prompt = "Install"
+            panel.message = "Choose a local .tcext extension bundle to install."
+            NSApp.activate()
+            guard panel.runModal() == .OK, let source = panel.url else { return }
+
+            let fm = FileManager.default
+            if source.pathExtension.lowercased() != "tcext" {
+                let pkgJSON = source.appending(path: "package.json")
+                installFailed = true
+                if fm.fileExists(atPath: pkgJSON.path) {
+                    installMessage =
+                        "That folder contains package.json (looks like a Raycast/JS extension). iFinder currently hosts native .tcext bundles only."
+                } else {
+                    installMessage = "Choose a packed .tcext extension bundle."
+                }
+                return
+            }
+
+            do {
+                let bundle = try ExtensionBundle.load(at: source, origin: .developer)
+                let folder = ExtensionBundle.developerFolder
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                let destination = folder.appending(
+                    path: "\(bundle.id).tcext", directoryHint: .isDirectory)
+                if source.resolvingSymlinksInPath().path != destination.resolvingSymlinksInPath().path {
+                    if fm.fileExists(atPath: destination.path) {
+                        try fm.removeItem(at: destination)
+                    }
+                    try fm.copyItem(at: source, to: destination)
+                }
+                coordinator.refresh()
+                installFailed = false
+                if settings.extensionDeveloperMode {
+                    installMessage = "Installed \(bundle.manifest.name) (\(bundle.manifest.version))."
+                } else {
+                    installMessage =
+                        "Installed \(bundle.manifest.name). Turn on \"Allow local unverified bundles\" above to run it."
+                }
+            } catch {
+                installFailed = true
+                installMessage =
+                    "Couldn't read extension manifest from \(source.lastPathComponent). Confirm it is a valid .tcext bundle."
+            }
         }
     }
 

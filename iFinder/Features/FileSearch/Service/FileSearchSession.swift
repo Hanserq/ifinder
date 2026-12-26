@@ -32,16 +32,62 @@ final class FileSearchSession {
     }
 
     /// No debounce: a search costs milliseconds, and the worker already runs only the newest.
-    init(index: FileIndex, videos: VideoSceneCatalog? = nil) {
+    init(
+        index: FileIndex,
+        videos: VideoSceneCatalog? = nil,
+        contentSearch: (@Sendable (String, FileSearchFilter) async -> [FileSearchResult])? = nil,
+        recentHistory: (@MainActor (FileSearchFilter) -> [FileSearchResult])? = nil,
+        projectDirs: (@MainActor () -> [String])? = nil
+    ) {
         searchOperation = { query, filter in
-            let names = await Task.detached(priority: .userInitiated) {
-                guard let prepared = FileSearchQuery.prepare(query) else {
-                    return index.recent(filter: filter)
+            let (effectiveQuery, effectiveFilter) = FileSearchQuery.applyingTypeHint(
+                query, explicitFilter: filter)
+            guard !effectiveQuery.isEmpty else {
+                if let recentHistory {
+                    return await recentHistory(effectiveFilter)
                 }
-                return index.search(prepared, filter: filter)
+                return await Task.detached(priority: .userInitiated) {
+                    index.recent(filter: effectiveFilter)
+                }.value
+            }
+            let names = await Task.detached(priority: .userInitiated) {
+                guard let prepared = FileSearchQuery.prepare(effectiveQuery) else {
+                    return [FileSearchResult]()
+                }
+                return index.search(prepared, filter: effectiveFilter)
             }.value
-            guard let videos, !query.isEmpty else { return names }
-            return await videos.merging(names, query: query, filter: filter)
+            var merged = names
+            if let projectDirs, (effectiveFilter == .all || effectiveFilter == .folders) {
+                let dirs = await projectDirs()
+                let terms = effectiveQuery.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+                if !terms.isEmpty {
+                    let home = FileManager.default.homeDirectoryForCurrentUser
+                    let fm = FileManager.default
+                    let matchedDirs: [FileSearchResult] = dirs.compactMap { path in
+                        let url = URL(filePath: path, directoryHint: .isDirectory)
+                        let name = url.lastPathComponent.lowercased()
+                        guard terms.allSatisfy({ name.contains($0) }), fm.fileExists(atPath: path) else {
+                            return nil
+                        }
+                        return FileSearchResult(url: url, isDirectory: true, homeDirectory: home)
+                    }
+                    if !matchedDirs.isEmpty {
+                        let existing = Set(matchedDirs.map(\.id))
+                        merged = matchedDirs + merged.filter { !existing.contains($0.id) }
+                    }
+                }
+            }
+            if let contentSearch, !effectiveQuery.contains("/"), effectiveQuery != "~" {
+                let contentHits = await contentSearch(effectiveQuery, effectiveFilter)
+                if !contentHits.isEmpty {
+                    let existing = Set(contentHits.map(\.id))
+                    var base = merged.filter { !existing.contains($0.id) }
+                    base.insert(contentsOf: contentHits, at: min(2, base.count))
+                    merged = Array(base.prefix(200))
+                }
+            }
+            guard let videos else { return merged }
+            return await videos.merging(merged, query: effectiveQuery, filter: effectiveFilter)
         }
     }
 

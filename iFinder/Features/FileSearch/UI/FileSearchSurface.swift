@@ -3,6 +3,8 @@ import SwiftUI
 struct FileSearchSurface: View {
     let url: URL
     var startMS: Int64? = nil
+    var pageNumber: Int? = nil
+    var onQuickLook: (() -> Void)? = nil
     @State private var sniffed: Sniffed?
 
     /// The head of a file whose extension left its kind open, read once per selection.
@@ -23,8 +25,8 @@ struct FileSearchSurface: View {
         let sniffed = self.sniffed?.url == url ? self.sniffed : nil
         switch FileSearchPreviewKind(pathExtension: url.pathExtension) ?? sniffed?.kind {
         case .quickLook: QuickLookSurface(url: url)
-        case .pdf: PDFSurface(url: url)
-        case .media: FileSearchMediaPlayer(url: url, startMS: startMS)
+        case .pdf: PDFSurface(url: url, pageNumber: pageNumber)
+        case .media: FileSearchMediaPlayer(url: url, startMS: startMS, onQuickLook: onQuickLook)
         case .text: PlainTextSurface(text: sniffed?.text ?? "")
         case nil: Color.clear
         }
@@ -40,14 +42,19 @@ struct FileSearchSurface: View {
     }
 
     private nonisolated static func readHead(of url: URL) -> Sniffed {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
+        guard FileSearchLocalMedia.isLocalRegularFile(url) else {
             return Sniffed(url: url, kind: .quickLook, text: nil)
         }
-        defer { try? handle.close() }
-        let head = (try? handle.read(upToCount: headLimit)) ?? Data()
-        let kind = FileSearchPreviewKind(
-            pathExtension: url.pathExtension, head: head, isWholeFile: head.count < headLimit)
-        let text = kind == .text ? String(decoding: head, as: UTF8.self) : nil
-        return Sniffed(url: url, kind: kind, text: text)
+        return FileSearchLocalMedia.withoutMaterializing {
+            guard let handle = try? FileHandle(forReadingFrom: url) else {
+                return Sniffed(url: url, kind: .quickLook, text: nil)
+            }
+            defer { try? handle.close() }
+            let head = (try? handle.read(upToCount: headLimit)) ?? Data()
+            let kind = FileSearchPreviewKind(
+                pathExtension: url.pathExtension, head: head, isWholeFile: head.count < headLimit)
+            let text = kind == .text ? String(decoding: head, as: UTF8.self) : nil
+            return Sniffed(url: url, kind: kind, text: text)
+        }
     }
 }

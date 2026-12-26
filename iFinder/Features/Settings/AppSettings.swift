@@ -372,6 +372,42 @@ final class AppSettings {
         }
     }
 
+    /// Opt-in persistent content & video scene index (text, code, PDF pages, OCR, video scenes).
+    var fileContentSearchEnabled: Bool {
+        didSet {
+            defaults.set(fileContentSearchEnabled, forKey: Key.fileContentSearchEnabled.rawValue)
+        }
+    }
+
+    /// Optional owner-selected local model folder path (e.g. EmbeddingGemma 2 weights).
+    var fileContentModelPath: String {
+        didSet {
+            defaults.set(fileContentModelPath, forKey: Key.fileContentModelPath.rawValue)
+        }
+    }
+
+    /// When false (default), content & video scene indexing runs only on AC power.
+    /// Never runs in Low Power Mode regardless of this setting.
+    var fileContentIndexOnBattery: Bool {
+        didSet {
+            defaults.set(fileContentIndexOnBattery, forKey: Key.fileContentIndexOnBattery.rawValue)
+        }
+    }
+
+    /// Blurs image/video thumbnails, inline preview, and timestamp Quick Look in File Search.
+    var fileSearchBlurPreviews: Bool {
+        didSet {
+            defaults.set(fileSearchBlurPreviews, forKey: Key.fileSearchBlurPreviews.rawValue)
+        }
+    }
+
+    /// Manually added coding repository folders searched by directory name only (never inner files).
+    var fileSearchProjectDirs: [String] {
+        didSet {
+            defaults.set(fileSearchProjectDirs, forKey: Key.fileSearchProjectDirs.rawValue)
+        }
+    }
+
     var notesEnabled: Bool {
         didSet { defaults.set(notesEnabled, forKey: Key.notesEnabled.rawValue) }
     }
@@ -768,6 +804,11 @@ final class AppSettings {
         case .fileSearchRemovedDefaultPatterns: adopt(\.fileSearchRemovedDefaultPatterns, from: stored)
         case .fileSearchShowInLauncher: adopt(\.fileSearchShowInLauncher, from: stored)
         case .fileSearchIncludesHiddenFiles: adopt(\.fileSearchIncludesHiddenFiles, from: stored)
+        case .fileContentSearchEnabled: adopt(\.fileContentSearchEnabled, from: stored)
+        case .fileContentModelPath: adopt(\.fileContentModelPath, from: stored)
+        case .fileContentIndexOnBattery: adopt(\.fileContentIndexOnBattery, from: stored)
+        case .fileSearchBlurPreviews: adopt(\.fileSearchBlurPreviews, from: stored)
+        case .fileSearchProjectDirs: adopt(\.fileSearchProjectDirs, from: stored)
         case .notesEnabled: adopt(\.notesEnabled, from: stored)
         case .notesRendersMarkdown: adopt(\.notesRendersMarkdown, from: stored)
         case .notesShowsFormattingBar: adopt(\.notesShowsFormattingBar, from: stored)
@@ -968,7 +1009,7 @@ final class AppSettings {
         paletteExpandedCenterDisplays =
             Set(defaults.stringArray(forKey: Key.paletteExpandedCenterDisplays.rawValue) ?? [])
         fileSearchEnabled = defaults.bool(forKey: Key.fileSearchEnabled.rawValue)
-        // Unset seeds home; a stored empty array is a cleared list that searches nothing.
+        // Unset starts empty (explicit selection); saved `["~"]` or `[]` is honored verbatim.
         fileSearchScopes =
             defaults.stringArray(forKey: Key.fileSearchScopes.rawValue)
             ?? FileSearchScope.defaultScopes
@@ -980,6 +1021,12 @@ final class AppSettings {
             || defaults.bool(forKey: Key.fileSearchShowInLauncher.rawValue)
         fileSearchIncludesHiddenFiles = defaults.bool(
             forKey: Key.fileSearchIncludesHiddenFiles.rawValue)
+        fileContentSearchEnabled = defaults.bool(forKey: Key.fileContentSearchEnabled.rawValue)
+        fileContentModelPath = defaults.string(forKey: Key.fileContentModelPath.rawValue) ?? ""
+        fileContentIndexOnBattery = defaults.bool(forKey: Key.fileContentIndexOnBattery.rawValue)
+        fileSearchBlurPreviews = defaults.object(forKey: Key.fileSearchBlurPreviews.rawValue) == nil
+            || defaults.bool(forKey: Key.fileSearchBlurPreviews.rawValue)
+        fileSearchProjectDirs = defaults.stringArray(forKey: Key.fileSearchProjectDirs.rawValue) ?? []
         notesEnabled = defaults.bool(forKey: Key.notesEnabled.rawValue)
         dictationEnabled = defaults.bool(forKey: Key.dictationEnabled.rawValue)
         dictationMode =

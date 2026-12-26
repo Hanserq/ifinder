@@ -92,6 +92,20 @@ final class MainAppLink {
         return message
     }
 
+    func fetchVaultThumbnail(itemID: String, entryID: String?, maxPixel: Int) async -> Data? {
+        guard case .vaultThumbnail(let data) = try? await request(
+            .vaultThumbnail(itemID: itemID, entryID: entryID, maxPixel: maxPixel))
+        else { return nil }
+        return data
+    }
+
+    func fetchScanCandidateThumbnail(path: String, isVideo: Bool, timestampMS: Int64?) async -> Data? {
+        guard case .vaultThumbnail(let data) = try? await request(
+            .scanCandidateThumbnail(path: path, isVideo: isVideo, timestampMS: timestampMS))
+        else { return nil }
+        return data
+    }
+
     private func request(_ call: SettingsWire.Call) async throws -> SettingsWire.Reply {
         try Task.checkCancellation()
         guard acceptsRequests else { throw SettingsWire.Failure.disconnected }

@@ -18,6 +18,7 @@ struct FileSearchScreen: PaletteScreen {
     private var indexer: FileIndexer { core.fileIndexer }
 
     private var needsAccess: Bool { indexer.status == .needsAccess }
+    private var needsScope: Bool { indexer.status == .needsScope }
 
     /// ↵ on the access hint opens the one pane that can fix it.
     var actsWithoutRows: Bool { needsAccess }
@@ -59,6 +60,28 @@ struct FileSearchScreen: PaletteScreen {
         return FileSearchActionsMenu.perform(shortcut, result: result, core: core)
     }
 
+    func tab(at selection: Int, backwards: Bool) -> Bool {
+        let filters = FileSearchFilter.allCases
+        let current = filters.firstIndex(of: vm.fileSearchFilter) ?? 0
+        let step = backwards ? -1 : 1
+        let next = (current + step + filters.count) % filters.count
+        vm.fileSearchFilter = filters[next]
+        return true
+    }
+
+    func move(_ delta: Int, axis: PaletteAxis, from selection: Int) -> Int? {
+        guard !rows.isEmpty else { return nil }
+        switch axis {
+        case .vertical:
+            guard vm.fileSearchViewMode == .grid else { return nil }
+            let geometry = PaletteGridGeometry(counts: [rows.count], columns: FileSearchGrid.columns)
+            return delta > 0 ? geometry.down(from: selection) : geometry.up(from: selection)
+        case .horizontal:
+            guard vm.fileSearchViewMode == .grid, vm.isBrowsingResults else { return nil }
+            return min(max(selection + delta, 0), rows.count - 1)
+        }
+    }
+
     func body(selection: Int, scroll: ScrollIntent) -> AnyView {
         AnyView(content(selection: selection, scroll: scroll))
     }
@@ -69,25 +92,71 @@ struct FileSearchScreen: PaletteScreen {
             emptyState
         } else {
             let selected = result(at: selection)
-            HStack(spacing: 0) {
-                FileSearchList(
-                    title: isShowingRecents ? String(localized: "Recent") : String(localized: "Results"),
-                    results: rows,
-                    selectedID: selected?.id,
-                    scroll: scroll,
-                    onSelect: { result in vm.selection = rows.firstIndex(of: result) ?? 0 },
-                    onActivate: { core.fileSearchCoordinator.open($0) },
-                    onActions: { result in
-                        if let index = rows.firstIndex(of: result) { vm.selection = index }
-                        openActions()
-                    },
-                    onDropped: { core.paletteCoordinator.dragLanded() }
-                )
-                .frame(width: metrics.size.clipboardListWidth)
-                Rectangle()
-                    .fill(Theme.Colors.separator)
-                    .frame(width: Theme.Size.hairline)
-                FileSearchPreview(result: selected)
+            let heading = isShowingRecents
+                ? String(localized: "Recent (Last 3 Days)")
+                : String(localized: "Results")
+            let clearAction: (() -> Void)? = isShowingRecents
+                ? { core.fileSearchCoordinator.clearHistory() }
+                : nil
+            GeometryReader { proxy in
+                let paneWidth =
+                    vm.fileSearchViewMode == .grid
+                    ? max(metrics.scaled(460), (proxy.size.width * 0.60).rounded())
+                    : min(metrics.size.fileSearchListWidth, (proxy.size.width * 0.40).rounded())
+                HStack(spacing: 0) {
+                    Group {
+                        if vm.fileSearchViewMode == .grid {
+                            FileSearchGrid(
+                                title: heading,
+                                results: rows,
+                                selectedID: selected?.id,
+                                scroll: scroll,
+                                blurred: core.settings.fileSearchBlurPreviews,
+                                onClearHistory: clearAction,
+                                onSelect: { result in
+                                    vm.selection = rows.firstIndex(of: result) ?? 0
+                                    vm.isBrowsingResults = true
+                                },
+                                onActivate: { core.fileSearchCoordinator.open($0) },
+                                onActions: { result in
+                                    if let index = rows.firstIndex(of: result) { vm.selection = index }
+                                    vm.isBrowsingResults = true
+                                    openActions()
+                                },
+                                onDropped: { core.paletteCoordinator.dragLanded() }
+                            )
+                        } else {
+                            FileSearchList(
+                                title: heading,
+                                results: rows,
+                                selectedID: selected?.id,
+                                scroll: scroll,
+                                onClearHistory: clearAction,
+                                onSelect: { result in
+                                    vm.selection = rows.firstIndex(of: result) ?? 0
+                                    vm.isBrowsingResults = true
+                                },
+                                onActivate: { core.fileSearchCoordinator.open($0) },
+                                onActions: { result in
+                                    if let index = rows.firstIndex(of: result) { vm.selection = index }
+                                    vm.isBrowsingResults = true
+                                    openActions()
+                                },
+                                onDropped: { core.paletteCoordinator.dragLanded() }
+                            )
+                        }
+                    }
+                    .frame(width: paneWidth)
+                    Rectangle()
+                        .fill(Theme.Colors.separator)
+                        .frame(width: Theme.Size.hairline)
+                    FileSearchPreview(
+                        result: selected,
+                        blurred: core.settings.fileSearchBlurPreviews,
+                        onToggleBlur: { core.settings.fileSearchBlurPreviews.toggle() },
+                        onQuickLook: { core.fileSearchCoordinator.toggleQuickLook($0) })
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
     }
@@ -95,17 +164,24 @@ struct FileSearchScreen: PaletteScreen {
     /// Nothing is said while a query runs: the rows it replaces would only flash a message.
     @ViewBuilder
     private var emptyState: some View {
-        if needsAccess {
+        if needsScope {
             EmptyResults(
-                text: String(localized: "Full Disk Access required"),
+                text: String(localized: "No folders selected"),
+                detail: String(
+                    localized: "Choose folders in Settings ▸ File Search to start indexing."),
+                systemImage: "folder.badge.plus")
+        } else if needsAccess {
+            EmptyResults(
+                text: String(localized: "Folder access required"),
                 detail: String(
                     localized: """
-                        Press ↵ to open Privacy & Security, then select iFinder under Full Disk Access.
+                        The selected folder can’t be read. Press ↵ to open Privacy & Security, \
+                        or choose another folder in Settings ▸ File Search.
                         """),
                 systemImage: "lock.shield")
         } else if !indexer.hasIndex, case .building(let items) = indexer.status {
             EmptyResults(
-                text: String(localized: "Indexing your disk…"),
+                text: String(localized: "Indexing selected folders…"),
                 detail: String(
                     localized: "\(items.formatted()) items so far. Results appear when it finishes."),
                 systemImage: "externaldrive")
@@ -117,7 +193,9 @@ struct FileSearchScreen: PaletteScreen {
         } else if session.state != .ready {
             Color.clear
         } else if isShowingRecents {
-            EmptyResults(text: String(localized: "Type to search files and folders"))
+            EmptyResults(
+                text: String(localized: "No recent files from the last 3 days"),
+                detail: String(localized: "Type to search indexed files, documents, images, and videos. Press Tab to cycle types."))
         } else {
             EmptyResults(text: vm.fileSearchFilter.emptyMessage)
         }
@@ -162,7 +240,7 @@ enum FileSearchActionsMenu {
             [
                 PopoverMenuItem(
                     title: result.openActionTitle,
-                    systemImage: result.moment != nil ? "play.fill" : (result.isDirectory ? "folder" : "doc"),
+                    systemImage: result.moment?.iconName ?? (result.isDirectory ? "folder" : "doc"),
                     shortcut: "↵"
                 ) { coordinator.open(result) },
                 PopoverMenuItem(
@@ -190,9 +268,16 @@ enum FileSearchActionsMenu {
                     title: String(localized: "Copy Path"), systemImage: "doc.on.clipboard", shortcut: "⌃⌘C"
                 ) { coordinator.copyPath(result) },
                 PopoverMenuItem(
-                    title: String(localized: "Move to Trash"), systemImage: "trash", startsSection: true,
+                    title: String(localized: "Move to Private Vault"), systemImage: "lock.shield",
+                    isEnabled: !result.isDirectory, startsSection: true
+                ) { coordinator.moveToVault(result) },
+                PopoverMenuItem(
+                    title: String(localized: "Move to Trash"), systemImage: "trash",
                     shortcut: "⌃X", isDestructive: true
-                ) { coordinator.trash(result) }
+                ) { coordinator.trash(result) },
+                PopoverMenuItem(
+                    title: String(localized: "Clear Search History"), systemImage: "clock.arrow.circlepath"
+                ) { coordinator.clearHistory() }
             ]
         return PopoverMenuContent(header: result.name, items: items)
     }

@@ -98,6 +98,11 @@ public final class FileIndex: Sendable {
     /// A favorite or a typed path can be outside the index. Only live, indexed files qualify.
     public func containsFile(at path: String) -> Bool {
         let current = state.withLock { $0 }
+        guard let policy = current.policy else { return false }
+        let allowedRoots = current.snapshot?.roots ?? policy.roots
+        guard allowedRoots.contains(where: { FileSearchScope.contains($0, path) }) else {
+            return false
+        }
         if let entry = current.added[path] { return !entry.isDirectory }
         guard let snapshot = current.snapshot, let entry = snapshot.lookup(path) else { return false }
         return !current.isDead(entry) && !snapshot.isDirectory(entry)

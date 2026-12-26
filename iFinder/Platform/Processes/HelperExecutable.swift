@@ -3,23 +3,33 @@ import Foundation
 nonisolated enum HelperExecutable {
     static let clipboard = directory.appending(path: "ClipboardTextHelper")
     static let fileIndex = directory.appending(path: "FileIndexHelper")
-
-    #if SWIFT_PACKAGE
-        private final class BundleToken {}
-
-        // SwiftPM puts the executables next to the test bundle, even when a separate tool runs it.
-        private static let directory: URL = {
-            let location = Bundle(for: BundleToken.self).bundleURL
-            return location.pathExtension == "xctest" ? location.deletingLastPathComponent() : location
-        }()
-        static let dictation = directory.appending(path: "DictationHelper")
-    #else
-        private static let directory = Bundle.main.bundleURL.appending(path: "Contents/Helpers")
+    static let dictation: URL = {
         #if DEBUG
-            private static let name = "iFinder Dev Dictation"
+            let candidates = ["iFinder Dev Dictation", "iFinder Dictation"]
         #else
-            private static let name = "iFinder Dictation"
+            let candidates = ["iFinder Dictation", "iFinder Dev Dictation"]
         #endif
-        static let dictation = directory.appending(path: "\(name).app/Contents/MacOS/\(name)")
-    #endif
+        for name in candidates {
+            let bundled = directory.appending(path: "\(name).app/Contents/MacOS/\(name)")
+            if FileManager.default.isExecutableFile(atPath: bundled.path) {
+                return bundled
+            }
+        }
+        return directory.appending(path: "DictationHelper")
+    }()
+
+    private final class BundleToken {}
+
+    // Detect bundled `.app/Contents/Helpers` at runtime: SwiftPM builds define `SWIFT_PACKAGE`
+    // even when linked into the standalone macOS app bundle.
+    private static let directory: URL = {
+        let helpers = Bundle.main.bundleURL.appending(path: "Contents/Helpers")
+        if Bundle.main.bundleURL.pathExtension == "app",
+            FileManager.default.fileExists(atPath: helpers.path)
+        {
+            return helpers
+        }
+        let location = Bundle(for: BundleToken.self).bundleURL
+        return location.pathExtension == "xctest" ? location.deletingLastPathComponent() : location
+    }()
 }

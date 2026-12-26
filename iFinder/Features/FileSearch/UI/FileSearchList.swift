@@ -8,6 +8,7 @@ struct FileSearchList: View {
     let results: [FileSearchResult]
     let selectedID: FileSearchResult.ID?
     let scroll: ScrollIntent
+    var onClearHistory: (() -> Void)? = nil
     let onSelect: (FileSearchResult) -> Void
     let onActivate: (FileSearchResult) -> Void
     let onActions: (FileSearchResult) -> Void
@@ -21,7 +22,18 @@ struct FileSearchList: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    SectionHeader(title: title, isFirst: true)
+                    HStack(alignment: .center) {
+                        SectionHeader(title: title, isFirst: true)
+                        if let onClearHistory {
+                            Spacer()
+                            Button("Clear", action: onClearHistory)
+                                .buttonStyle(.plain)
+                                .font(metrics.typography.keyCap.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.trailing, metrics.spacing.xs)
+                                .help("Clear 3-day recent file search history")
+                        }
+                    }
                     ForEach(results) { result in
                         FileSearchRow(result: result, selected: result.id == selectedID)
                             .selectionFrame(result.id == selectedID)
@@ -50,7 +62,7 @@ struct FileSearchList: View {
 
 extension FileSearchResult {
     var openActionTitle: String {
-        if moment != nil { return String(localized: "Play Scene") }
+        if let moment { return moment.actionLabel }
         return isDirectory ? String(localized: "Open Folder") : String(localized: "Open File")
     }
 
@@ -112,7 +124,7 @@ struct FileSearchRow: View {
                 .truncationMode(.middle)
                 .layoutPriority(1)
             if let moment = result.moment {
-                Label(moment.timestamp, systemImage: "play.fill")
+                Label(moment.badgeText, systemImage: moment.iconName)
                     .font(metrics.typography.rowTrailing.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -145,7 +157,9 @@ struct FileSearchRow: View {
         .armedHover($hovered)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(result.name)
-        .accessibilityValue(result.moment?.timestamp ?? result.parentPath)
+        .accessibilityValue(
+            result.moment.map { [$0.source, $0.badgeText, $0.excerpt].compactMap { $0 }.joined(separator: ", ") }
+                ?? result.parentPath)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .task(id: IconRequest(result.id)) {
             if let warm = IconCache.cachedFitted(forFile: result.id) {

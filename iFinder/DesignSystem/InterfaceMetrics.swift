@@ -59,6 +59,9 @@ struct InterfaceMetrics: Equatable, Sendable {
         let scale: CGFloat
 
         var panelWidth: CGFloat { scaledPoints(Theme.Size.panelWidth, scale) }
+        var fileSearchPanelWidth: CGFloat { scaledPoints(Theme.Size.fileSearchPanelWidth, scale) }
+        var fileSearchPanelHeight: CGFloat { scaledPoints(Theme.Size.fileSearchPanelHeight, scale) }
+        var fileSearchListWidth: CGFloat { scaledPoints(Theme.Size.fileSearchListWidth, scale) }
         var extensionPreviewPaneMinimumWidth: CGFloat {
             scaledPoints(Theme.Size.extensionPreviewPaneMinimumWidth, scale)
         }

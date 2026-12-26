@@ -65,19 +65,26 @@ struct FeatureSetupReview: View {
                     case .pane(.windowManagement):
                         Button("Turn On") { settings.windowManagementEnabled = true }
                     case .pane(.fileSearch):
-                        Button("Turn On") { settings.fileSearchEnabled = true }
+                        Button("Set Up…") {
+                            showSettings(.fileSearch, .section(.fileSearchSearchScopes))
+                        }
                     default:
                         setupButton(feature)
                     }
                 } label: {
                     Text(feature.title)
                     if feature == .pane(.fileSearch) {
-                        Text("Indexes your disk for instant results. Needs Full Disk Access.")
+                        Text("Choose folders to index on this Mac before turning File Search on.")
                     } else if feature == .pane(.snippets) {
                         Text("Review keystroke access before using snippet keywords.")
                     }
                 }
             } else if feature == .pane(.fileSearch) {
+                if fileStatus == .needsScope {
+                    LabeledContent("Search Scopes") {
+                        Button("Set Up…") { showSettings(.fileSearch, .section(.fileSearchSearchScopes)) }
+                    }
+                }
                 if fileStatus == .needsAccess {
                     LabeledContent("Full Disk Access") {
                         Button("Set Up…") { showSettings(.fileSearch, .section(.fileSearchFullDiskAccess)) }

@@ -68,13 +68,16 @@ enum Theme {
     }
 
     enum Size {
-        static let panelWidth: CGFloat = 750
+        static let panelWidth: CGFloat = 820
+        static let fileSearchPanelWidth: CGFloat = 1080
+        static let fileSearchPanelHeight: CGFloat = 680
+        static let fileSearchListWidth: CGFloat = 340
         static let extensionPreviewPaneMinimumWidth: CGFloat = 300
         static let extensionMetadataWidth: CGFloat = 232
         static let extensionMarkdownImageHeight: CGFloat = 160
         static let extensionInlineImageLimit = CGSize(width: 160, height: 32)
         static let extensionFormMinimumColumnWidth: CGFloat = 150
-        static let panelHeight: CGFloat = 475
+        static let panelHeight: CGFloat = 530
         /// Opening size on a first run and the floor: below it the title bar's own parts collide.
         static let noteWindow = CGSize(width: 440, height: 180)
         static let noteWindowMaxHeight: CGFloat = 860

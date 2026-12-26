@@ -79,6 +79,17 @@ final class LauncherCoordinator {
             }
             ranking.visit(itemKey: app.preferenceKey, query: term)
         }
+        // Native zero-idle utilities (kill, brew, ip/wifi, color picker).
+        if LauncherUtilitiesService.isUtilityEntry(app) {
+            core.launcherUtilities.activate(app, core: core)
+            return
+        }
+        // Native Google / YouTube / GitHub / Wikipedia / Reddit / Amazon rows open in browser.
+        if app.id.hasPrefix(WebSuggestService.entryIDPrefix) {
+            paletteCoordinator.hidePalette(restoreFocus: false)
+            AppLauncher.open(app.url)
+            return
+        }
         // Commands dispatch before the palette hides: mode-switching commands keep it open.
         if app.kind == .command {
             guard let id = CommandCatalog.command(for: app) else { return }

@@ -20,7 +20,9 @@ enum SyncSettingScope {
         case .language, .applicationsEnabled, .searchScopes, .systemSettingsEnabled,
             .systemActionsEnabled, .builtInCommandsEnabled, .customCommandsEnabled,
             .quicklinksEnabled, .appleShortcutsEnabled, .aiEnabled, .dictationModel,
-            .dictationMicrophone, .fileSearchEnabled, .fileSearchScopes, .notesEnabled,
+            .dictationMicrophone, .fileSearchEnabled, .fileSearchScopes,
+            .fileContentSearchEnabled, .fileContentModelPath, .fileContentIndexOnBattery,
+            .fileSearchBlurPreviews, .fileSearchProjectDirs, .notesEnabled,
             .notesFolder, .snippetsFolder, .navigationEnabled, .windowManagementEnabled,
             .clipboardEnabled, .emojiEnabled, .widgetFlight:
             nil

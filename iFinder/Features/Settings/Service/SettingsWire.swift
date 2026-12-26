@@ -28,6 +28,8 @@ enum SettingsWire {
         case mcp(MCPSettingsCall)
         case backup(BackupSettingsCall)
         case extensions(ExtensionCall)
+        case vaultThumbnail(itemID: String, entryID: String?, maxPixel: Int)
+        case scanCandidateThumbnail(path: String, isVideo: Bool, timestampMS: Int64?)
         #if DEBUG
             case extensionLog(String)
         #endif
@@ -38,6 +40,7 @@ enum SettingsWire {
         case backupPreview(BackupPreview)
         case backupReport(BackupReport)
         case extensions
+        case vaultThumbnail(Data?)
         #if DEBUG
             case extensionLog(ExtensionDeveloperLog?)
         #endif

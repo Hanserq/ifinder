@@ -92,6 +92,16 @@ enum SettingsBackupCoverage {
     }
 
     private static let shippedExclusions: [String: String] = [
+        AppSettingsKey.fileContentSearchEnabled.rawValue:
+            "Deep content and video scene indexing requires local consent on this Mac.",
+        AppSettingsKey.fileContentModelPath.rawValue:
+            "Names a local model folder on this Mac; another Mac may not have it.",
+        AppSettingsKey.fileContentIndexOnBattery.rawValue:
+            "Power-source indexing policy stays local to this Mac.",
+        AppSettingsKey.fileSearchBlurPreviews.rawValue:
+            "Privacy blur preference stays local to this Mac.",
+        AppSettingsKey.fileSearchProjectDirs.rawValue:
+            "Project directory paths are local to this Mac.",
         AppSettingsKey.extensionsEnabled.rawValue: "Running extensions requires local consent.",
         AppSettingsKey.dictationEnabled.rawValue:
             "Microphone capture is an opt-in capability on this Mac; a backup must not enable it.",

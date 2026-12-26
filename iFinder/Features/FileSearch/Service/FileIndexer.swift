@@ -1,13 +1,34 @@
 import CoreServices
+import Darwin
 import FileIndexing
 import Foundation
+
+@MainActor
+struct FileIndexAccess {
+    var hasFullDiskAccess: @MainActor () -> Bool
+    var canReadRoot: @MainActor (String) -> Bool
+
+    static let live = Self(
+        hasFullDiskAccess: Permissions.hasFullDiskAccess,
+        canReadRoot: Permissions.canReadDirectory)
+
+    static func fullDiskAccessOnly(_ check: @escaping @MainActor () -> Bool) -> Self {
+        Self(hasFullDiskAccess: check, canReadRoot: { _ in false })
+    }
+}
 
 /// The crawl runs in `FileIndexHelper`, so its memory leaves when that process exits.
 @MainActor
 @Observable
 final class FileIndexer {
+    typealias BuildRunner =
+        @Sendable (
+            FileSearchPolicy.Request, URL, @escaping @Sendable (Int) -> Void
+        ) async -> FileIndexBuild.Outcome
+
     enum Status: Codable, Equatable, Sendable {
         case off
+        case needsScope
         case needsAccess
         case building(items: Int)
         case ready(items: Int, builtAt: Date)
@@ -20,14 +41,19 @@ final class FileIndexer {
     @ObservationIgnored let index = FileIndex()
     @ObservationIgnored var onIndexChanged: (() -> Void)?
     @ObservationIgnored var onRecentChanged: (() -> Void)?
+    @ObservationIgnored var onFoldersChanged: (([String]) -> Void)?
     @ObservationIgnored private var policy: FileSearchPolicy?
     @ObservationIgnored private var isEnabled = false
     @ObservationIgnored private var watcher: FileSystemWatcher?
     @ObservationIgnored private(set) var buildTask: Task<Void, Never>?
     @ObservationIgnored private var liveRefresh: Task<Void, Never>?
     @ObservationIgnored private var isRecentStale = false
+    @ObservationIgnored private var buildRevision = 0
+    @ObservationIgnored private var usingPerRootAccess = false
     private let directory: URL
-    private let hasFullDiskAccess: () -> Bool
+    private let access: FileIndexAccess
+    private let buildRunner: BuildRunner
+    private let rebuildDebounce: Duration
     @ObservationIgnored private let events = DispatchQueue(
         label: "local.hanser.ifinder.file-index.events", qos: .utility)
 
@@ -36,10 +62,21 @@ final class FileIndexer {
     init(
         directory: URL = AppPaths.applicationSupport().appending(
             path: "FileIndex", directoryHint: .isDirectory),
-        hasFullDiskAccess: @escaping () -> Bool = Permissions.hasFullDiskAccess
+        access: FileIndexAccess = .live,
+        rebuildDebounce: Duration = .seconds(1),
+        buildRunner: @escaping BuildRunner = FileIndexBuild.run
     ) {
         self.directory = directory
-        self.hasFullDiskAccess = hasFullDiskAccess
+        self.access = access
+        self.rebuildDebounce = rebuildDebounce
+        self.buildRunner = buildRunner
+    }
+
+    convenience init(
+        directory: URL,
+        hasFullDiskAccess: @escaping @MainActor () -> Bool
+    ) {
+        self.init(directory: directory, access: .fullDiskAccessOnly(hasFullDiskAccess))
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -49,6 +86,7 @@ final class FileIndexer {
             activate()
         } else {
             resetIndex()
+            usingPerRootAccess = false
             // An index of every filename is not something to leave behind once it is unused.
             try? FileManager.default.removeItem(at: directory)
             status = .off
@@ -60,18 +98,40 @@ final class FileIndexer {
         let previous = self.policy
         self.policy = policy
         guard isEnabled else { return }
-        guard let previous, status != .needsAccess, !policy.roots.isEmpty else { return activate() }
-        if previous.roots != policy.roots {
-            guard hasFullDiskAccess() else { return loseAccess() }
-            resetIndex(policy: policy)
+        guard let previous, status != .needsAccess, status != .needsScope, !policy.roots.isEmpty else {
+            return activate()
         }
-        build(after: .seconds(1))
+        // Drop old results and snapshot immediately whenever roots, exclusions, or hidden visibility change.
+        if previous.fingerprint != policy.fingerprint {
+            resetIndex(policy: policy)
+            removeSnapshot()
+        }
+        guard hasAccess(for: policy) else { return loseAccess() }
+        build(after: rebuildDebounce)
     }
 
     /// Full Disk Access can be granted or revoked at any time, and nothing announces it.
-    func refreshAccess() {
-        guard isEnabled else { return }
-        let granted = hasFullDiskAccess()
+    func refreshAccess(probeRoots: Bool = false) {
+        guard isEnabled, let policy else { return }
+        guard !policy.roots.isEmpty else {
+            if status != .needsScope {
+                resetIndex(policy: policy)
+                removeSnapshot()
+                usingPerRootAccess = false
+                status = .needsScope
+            }
+            return
+        }
+        let granted: Bool
+        if access.hasFullDiskAccess() {
+            usingPerRootAccess = false
+            granted = true
+        } else if usingPerRootAccess || probeRoots {
+            granted = policy.roots.contains(where: access.canReadRoot)
+            usingPerRootAccess = granted
+        } else {
+            granted = false
+        }
         if granted, status == .needsAccess {
             activate()
         } else if !granted, status != .needsAccess {
@@ -80,31 +140,54 @@ final class FileIndexer {
     }
 
     func rebuild() {
-        guard isEnabled, let policy, !policy.roots.isEmpty else { return }
-        if status == .needsAccess { return activate() }
+        guard isEnabled, let policy else { return }
+        guard !policy.roots.isEmpty else {
+            resetIndex(policy: policy)
+            removeSnapshot()
+            usingPerRootAccess = false
+            status = .needsScope
+            return
+        }
+        if status == .needsAccess || status == .needsScope { return activate() }
         build(after: .zero)
+    }
+
+    private func hasAccess(for policy: FileSearchPolicy) -> Bool {
+        if access.hasFullDiskAccess() {
+            usingPerRootAccess = false
+            return true
+        }
+        let readable = policy.roots.contains(where: access.canReadRoot)
+        usingPerRootAccess = readable
+        return readable
     }
 
     private func activate() {
         guard isEnabled, let policy else { return }
-        guard hasFullDiskAccess() else {
+        guard !policy.roots.isEmpty else {
+            resetIndex(policy: policy)
+            removeSnapshot()
+            usingPerRootAccess = false
+            status = .needsScope
+            return
+        }
+        guard hasAccess(for: policy) else {
             loseAccess()
             return
         }
-        guard !policy.roots.isEmpty else {
-            resetIndex(policy: policy)
-            status = .ready(items: 0, builtAt: .now)
+        let current = index.snapshot
+        if status != .needsAccess, status != .needsScope, current?.fingerprint == policy.fingerprint {
             return
         }
-        let current = index.snapshot
-        if current?.fingerprint == policy.fingerprint { return }
-        if status != .needsAccess, let snapshot = FileIndexSnapshot(contentsOf: indexURL),
+        if status != .needsAccess, status != .needsScope,
+            let snapshot = FileIndexSnapshot(contentsOf: indexURL),
             snapshot.fingerprint == policy.fingerprint
         {
             load(snapshot)
         } else {
-            if current == nil {
+            if current == nil || current?.fingerprint != policy.fingerprint {
                 index.replace(with: nil, policy: policy)
+                hasIndex = false
                 onIndexChanged?()
             }
             build(after: .zero)
@@ -113,11 +196,17 @@ final class FileIndexer {
 
     private func loseAccess() {
         resetIndex()
-        try? FileManager.default.removeItem(at: indexURL)
+        usingPerRootAccess = false
+        removeSnapshot()
         status = .needsAccess
     }
 
+    private func removeSnapshot() {
+        try? FileManager.default.removeItem(at: indexURL)
+    }
+
     private func resetIndex(policy: FileSearchPolicy? = nil) {
+        buildRevision &+= 1
         buildTask?.cancel()
         buildTask = nil
         liveRefresh?.cancel()
@@ -146,15 +235,19 @@ final class FileIndexer {
         let apply: @Sendable ([FileSystemWatcher.Event]) -> Void = { [weak self] batch in
             let countBefore = index.itemCount
             let recentBefore = index.recentRevision
-            let needsRebuild = Self.handle(batch, roots: roots, index: index)
+            let (needsRebuild, changedFolders) = Self.handle(batch, roots: roots, index: index)
             let recentChanged = index.recentRevision != recentBefore
             // Most batches touch neither the count nor Recent, and need no trip to the main actor.
-            guard needsRebuild || recentChanged || index.itemCount != countBefore else { return }
+            guard needsRebuild || recentChanged || index.itemCount != countBefore || !changedFolders.isEmpty
+            else { return }
             Task { @MainActor in
                 if needsRebuild {
                     self?.requestRebuild()
                 } else {
-                    self?.scheduleLiveRefresh(recentChanged: recentChanged)
+                    if !changedFolders.isEmpty { self?.onFoldersChanged?(changedFolders) }
+                    if recentChanged || index.itemCount != countBefore {
+                        self?.scheduleLiveRefresh(recentChanged: recentChanged)
+                    }
                 }
             }
         }
@@ -164,29 +257,30 @@ final class FileIndexer {
 
     private nonisolated static func handle(
         _ batch: [FileSystemWatcher.Event], roots: [String], index: FileIndex
-    ) -> Bool {
+    ) -> (needsRebuild: Bool, changedFolders: [String]) {
         var folders: [String: Bool] = [:]
         for event in batch where !event.has(kFSEventStreamEventFlagHistoryDone) {
             if event.has(kFSEventStreamEventFlagRootChanged)
                 || event.has(kFSEventStreamEventFlagEventIdsWrapped)
             {
-                return true
+                return (true, [])
             }
             var path = event.path
             if path.count > 1, path.hasSuffix("/") { path.removeLast() }
             let recursive = event.has(kFSEventStreamEventFlagMustScanSubDirs)
             if recursive, roots.contains(where: { FileSearchScope.contains(path, $0) }) {
-                return true
+                return (true, [])
             }
             folders[path] = (folders[path] ?? false) || recursive
         }
-        return Signposts.interval("FileIndexer.update") {
+        let needsRebuild = Signposts.interval("FileIndexer.update") {
             var needsRebuild = false
             for (path, recursive) in folders where index.apply(folder: path, recursive: recursive) {
                 needsRebuild = true
             }
             return needsRebuild
         }
+        return (needsRebuild, Array(folders.keys))
     }
 
     private func requestRebuild() {
@@ -214,46 +308,71 @@ final class FileIndexer {
 
     /// A newer request cancels this one, which terminates its helper.
     private func build(after delay: Duration) {
-        guard let policy else { return }
+        guard let policy, !policy.roots.isEmpty else { return }
+        buildRevision &+= 1
+        let ticket = buildRevision
         buildTask?.cancel()
         let request = policy.request
+        let expectedPolicy = policy
         let fingerprint = policy.fingerprint
-        let output = indexURL
-        buildTask = Task { [weak self, hasFullDiskAccess] in
+        let finalOutput = indexURL
+        let stagedOutput = directory.appending(path: "index-\(UUID().uuidString).bin")
+        buildTask = Task { [weak self, buildRunner] in
             if delay > .zero { try? await Task.sleep(for: delay) }
             // A reset before this ran has already set the status.
-            guard !Task.isCancelled else { return }
-            guard hasFullDiskAccess() else {
-                self?.loseAccess()
+            guard let self, !Task.isCancelled, self.isEnabled, self.buildRevision == ticket else {
                 return
             }
-            self?.status = .building(items: 0)
+            guard self.hasAccess(for: expectedPolicy) else {
+                self.loseAccess()
+                return
+            }
+            self.status = .building(items: 0)
             let report: @Sendable (Int) -> Void = { [weak self] count in
-                Task { @MainActor in self?.progress(count) }
+                Task { @MainActor in self?.progress(count, ticket: ticket) }
             }
-            let result = await FileIndexBuild.run(
-                request: request, output: output, progress: report)
-            guard let self, !Task.isCancelled else { return }
-            buildTask = nil
-            guard hasFullDiskAccess() else { return loseAccess() }
-            if result == .unavailable {
-                resetIndex(policy: policy)
-                try? FileManager.default.removeItem(at: output)
-                status = .failed
+            let result = await buildRunner(request, stagedOutput, report)
+            guard !Task.isCancelled, self.isEnabled, self.buildRevision == ticket,
+                self.policy?.fingerprint == fingerprint
+            else {
+                try? FileManager.default.removeItem(at: stagedOutput)
                 return
             }
-            guard result == .built, let snapshot = FileIndexSnapshot(contentsOf: output),
+            self.buildTask = nil
+            guard self.hasAccess(for: expectedPolicy) else {
+                try? FileManager.default.removeItem(at: stagedOutput)
+                return self.loseAccess()
+            }
+            if result == .unavailable {
+                try? FileManager.default.removeItem(at: stagedOutput)
+                self.resetIndex(policy: expectedPolicy)
+                self.removeSnapshot()
+                self.status = .failed
+                return
+            }
+            guard result == .built, let snapshot = FileIndexSnapshot(contentsOf: stagedOutput),
                 snapshot.fingerprint == fingerprint
             else {
-                status = .failed
+                try? FileManager.default.removeItem(at: stagedOutput)
+                self.status = .failed
                 return
             }
-            load(snapshot)
+            try? FileManager.default.createDirectory(
+                at: self.directory, withIntermediateDirectories: true)
+            guard rename(stagedOutput.path, finalOutput.path) == 0,
+                let committed = FileIndexSnapshot(contentsOf: finalOutput),
+                committed.fingerprint == fingerprint
+            else {
+                try? FileManager.default.removeItem(at: stagedOutput)
+                self.status = .failed
+                return
+            }
+            self.load(committed)
         }
     }
 
-    private func progress(_ count: Int) {
-        guard buildTask != nil, case .building = status else { return }
+    private func progress(_ count: Int, ticket: Int) {
+        guard buildTask != nil, buildRevision == ticket, case .building = status else { return }
         status = .building(items: count)
     }
 }

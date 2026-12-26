@@ -22,6 +22,7 @@ struct SettingsDetailView: View {
             case .extensions: ExtensionsSettingsView()
             case .dictation: DictationSettingsView()
             case .fileSearch: FileSearchSettingsView()
+            case .privateVault: PrivateVaultSettingsView()
             case .notes: NotesSettingsView()
             case .snippets: SnippetsSettingsView()
             case .navigation: NavigationSettingsView()

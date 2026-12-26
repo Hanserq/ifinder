@@ -20,6 +20,8 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     private var renderingOutset: CGFloat = 0
     /// Live only between mouse-down and mouse-up on a drag handle; nil means a move was ours.
     private var drag: DragSession?
+    /// True while `positionPanel` applies a mode-specific resize so `windowDidMove` preserves the base anchor.
+    private var isPositioningProgrammatically = false
     private let dropGuides = PaletteDropGuideController()
     let quickLook = PaletteQuickLookController()
     /// ⌘V: `Edit ▸ Paste` claims it before `sendEvent` whenever the board also carries text.
@@ -171,6 +173,9 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         core.roomCoordinator.paletteDidHide()
         quickLook.close()
         core.palette.noteVisible(false)
+        core.privateVault.lockFromLauncher()
+        core.palette.vaultFolderID = nil
+        core.palette.vaultFolderSubpath = ""
         core.extensionCoordinator.shown?.screen.paletteDidHide()
         core.clipboardStore.setTextSearchActive(false)
         // Drop the anchor, so the next summon re-resolves for the screen in use then.
@@ -181,8 +186,11 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         // Drop the multi-MB preview bitmaps, so idle RAM returns near baseline.
         ImageThumbnail.purgePreviews()
         FilePreviewThumbnail.purgePreviews()
+        VideoFrameThumbnailCache.purge()
         IconCache.purgeFitted()
         if let screen = core.extensionCoordinator.shown?.screen, screen.usesNavigation || screen.form != nil {
+            popToRootNow()
+        } else if core.palette.mode == .privateVault {
             popToRootNow()
         } else {
             schedulePopToRoot()
@@ -244,6 +252,7 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         commandEscapeTap.disable()
         guard isVisible, !core.isShowingDialog else { return }
+        if core.privateVault.isAuthenticating { return }
         if core.palette.menuOpen { return }
         if quickLook.isVisible {
             quickLook.noteKeyLost()
@@ -280,7 +289,7 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
 
     /// A drag re-anchors the session, so the next resize grows from where the user left it.
     func windowDidMove(_ notification: Notification) {
-        guard let panel else { return }
+        guard let panel, !isPositioningProgrammatically else { return }
         let moved = PalettePlacement.anchor(of: panel.frame, outset: renderingOutset)
         guard moved != anchor else { return }
         guard drag != nil else { anchor = moved; return }
@@ -513,6 +522,21 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
                 return false
             }
         }
+        panel.onOptionShortcut = { [weak self] event in
+            guard let self,
+                ASCIIKeyboardLayout.character(for: event)?.lowercased() == "c",
+                core.settings.clipboardEnabled
+            else { return false }
+            if core.palette.mode == .clipboard {
+                if !core.palette.pop() { core.palette.prepare(mode: .launcher) }
+            } else {
+                core.palette.push(mode: .clipboard)
+            }
+            return true
+        }
+        panel.onSpaceQuickLook = { [weak self] in
+            self?.core.fileSearchCoordinator.quickLookSelected() ?? false
+        }
         self.panel = panel
         return panel
     }
@@ -533,9 +557,35 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     private func positionPanel(_ panel: NSPanel) {
         guard let anchor = resolveAnchor() else { return }
         let presentation = core.paletteCoordinator.presentation
-        let size = CGSize(width: metrics.size.panelWidth, height: presentation.height(in: metrics))
         renderingOutset = presentation.renderingOutset
-        let frame = PalettePlacement.frame(at: anchor, size: size, outset: renderingOutset)
+        let frame: CGRect
+        if presentation == .expanded, core.palette.mode == .fileSearch {
+            let visible = (panel.screen ?? targetScreen())?.visibleFrame
+            let margin: CGFloat = 48
+            let maxW = visible.map { max(metrics.size.panelWidth, $0.width - margin) }
+                ?? metrics.size.fileSearchPanelWidth
+            let maxH = visible.map { max(metrics.size.panelHeight, $0.height - margin) }
+                ?? metrics.size.fileSearchPanelHeight
+            let width = min(metrics.size.fileSearchPanelWidth, maxW)
+            let height = min(metrics.size.fileSearchPanelHeight, maxH)
+            var originX = anchor.x + (metrics.size.panelWidth - width) / 2
+            var topY = anchor.y
+            if let visible {
+                originX = min(max(originX, visible.minX + 16), visible.maxX - width - 16)
+                if topY - height < visible.minY + 16 {
+                    topY = min(visible.maxY - 16, visible.minY + height + 16)
+                }
+            }
+            frame = PalettePlacement.frame(
+                at: CGPoint(x: originX, y: topY),
+                size: CGSize(width: width, height: height),
+                outset: 0)
+        } else {
+            let size = CGSize(width: metrics.size.panelWidth, height: presentation.height(in: metrics))
+            frame = PalettePlacement.frame(at: anchor, size: size, outset: renderingOutset)
+        }
+        isPositioningProgrammatically = true
+        defer { isPositioningProgrammatically = false }
         panel.setFrame(frame, display: true)
     }
 

@@ -75,6 +75,27 @@ struct LauncherScreen: PaletteScreen {
             }
             return core.customCommands.command(entryID: id).map(AppEntry.init)
         }.flatMap { $0.name == vm.query ? $0 : nil }
+        let utilityEntries = pinned == nil ? core.launcherUtilities.entries(for: vm.query) : []
+        let webEntries =
+            pinned == nil && utilityEntries.isEmpty ? core.webSuggest.entries(for: vm.query) : []
+        let specialEntries = utilityEntries.isEmpty ? webEntries : utilityEntries
+        if !specialEntries.isEmpty {
+            self.results = specialEntries
+            self.files = []
+            self.fallbacks = []
+            self.pinsFavorites = false
+            self.pinnedFavorites = []
+            self.meetingCount = 0
+            self.suggestionCount = 0
+            self.matchCount = specialEntries.count
+            self.meetingID = nil
+            self.widgetSlots = []
+            self.leadCard = nil
+            (self.rows, self.entryStart) = Self.makeRows(
+                hasWidgets: false, card: nil, favorites: [],
+                results: specialEntries, files: [], fallbacks: [])
+            return
+        }
         let ordered =
             pinned.map { AppIndex.Results(entries: [$0], matchCount: 1) }
             ?? appIndex.orderedResults(
@@ -192,7 +213,14 @@ struct LauncherScreen: PaletteScreen {
         case .meeting(let meeting):
             return meeting.link == nil
                 ? String(localized: "Open in Calendar") : String(localized: "Join Meeting")
-        case .entry(let app): return app.kind.descriptor.openVerb.resolved()
+        case .entry(let app):
+            if LauncherUtilitiesService.isUtilityEntry(app) {
+                return core.launcherUtilities.actionTitle(for: app)
+            }
+            if app.id.hasPrefix(WebSuggestService.entryIDPrefix) {
+                return String(localized: "Search in Browser")
+            }
+            return app.kind.descriptor.openVerb.resolved()
         case .file(let result):
             return result.openActionTitle
         case .fallback(let fallback, _): return fallback.openVerb
@@ -272,6 +300,26 @@ struct LauncherScreen: PaletteScreen {
         case .meeting(let meeting):
             return MeetingActionsMenu.content(meeting: meeting, core: core)
         case .entry(let app):
+            if LauncherUtilitiesService.isUtilityEntry(app) {
+                return core.launcherUtilities.actions(for: app, core: core)
+            }
+            if app.id.hasPrefix(WebSuggestService.entryIDPrefix) {
+                return PopoverMenuContent(
+                    header: app.name,
+                    items: [
+                        PopoverMenuItem(
+                            title: String(localized: "Open in Browser"), systemImage: "globe", shortcut: "↵"
+                        ) {
+                            core.launcherCoordinator.launch(app, searchQuery: vm.query)
+                        },
+                        PopoverMenuItem(
+                            title: String(localized: "Copy Search URL"), systemImage: "link", shortcut: "⌘↵"
+                        ) {
+                            Paster.copyPlainText(app.url.absoluteString)
+                            core.showMessage(String(localized: "Copied URL"))
+                        }
+                    ])
+            }
             return AppActionsMenu.content(
                 app: app, searchQuery: vm.query, core: core, running: running,
                 favorites: favoriteActions(for: .entry(app), at: selection),
@@ -332,6 +380,14 @@ struct LauncherScreen: PaletteScreen {
         }
         if let file = file(at: selection) {
             core.fileSearchCoordinator.showInFinder(file)
+            return true
+        }
+        if let app = entry(at: selection), LauncherUtilitiesService.isUtilityEntry(app) {
+            return core.launcherUtilities.secondary(app, core: core)
+        }
+        if let app = entry(at: selection), app.id.hasPrefix(WebSuggestService.entryIDPrefix) {
+            Paster.copyPlainText(app.url.absoluteString)
+            core.showMessage(String(localized: "Copied URL"))
             return true
         }
         guard let app = entry(at: selection), app.canRevealInFinder else { return false }

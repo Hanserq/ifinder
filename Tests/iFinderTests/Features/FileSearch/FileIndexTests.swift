@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import FileIndexing
@@ -118,6 +119,206 @@ extension FileSearchSuite {
             await rebuild.value
             #expect(indexer.status == .failed)
             #expect(!indexer.hasIndex)
+        }
+
+        @MainActor
+        @Test func freshSettingsDefaultToEmptyScopeAndHonorExplicitSavedChoices() throws {
+            let unset = try ScratchDefaults("scopes-unset")
+            let fresh = AppSettings(defaults: unset.defaults, domain: unset.name)
+            #expect(!fresh.fileSearchEnabled)
+            #expect(fresh.fileSearchScopes.isEmpty)
+
+            let savedHome = try ScratchDefaults("scopes-home")
+            savedHome.defaults.set(["~"], forKey: AppSettingsKey.fileSearchScopes.rawValue)
+            let homeSettings = AppSettings(defaults: savedHome.defaults, domain: savedHome.name)
+            #expect(homeSettings.fileSearchScopes == ["~"])
+
+            let savedEmpty = try ScratchDefaults("scopes-empty")
+            savedEmpty.defaults.set([String](), forKey: AppSettingsKey.fileSearchScopes.rawValue)
+            let emptySettings = AppSettings(defaults: savedEmpty.defaults, domain: savedEmpty.name)
+            #expect(emptySettings.fileSearchScopes.isEmpty)
+        }
+
+        @MainActor
+        @Test func enablingOneSiblingWithFullAccessNeverEnumeratesTheOther() async throws {
+            let scratch = try ScratchDirectory("sibling-isolation")
+            let home = try Self.canonicalDirectory(scratch)
+            let alpha = home.appending(path: "alpha")
+            let beta = home.appending(path: "beta")
+            let cacheDir = home.appending(path: "cache")
+            try Self.write(alpha.appending(path: "alpha-only.txt"))
+            try Self.write(beta.appending(path: "beta-secret.txt"))
+            let recorder = BuildRecorder()
+            let indexer = FileIndexer(
+                directory: cacheDir,
+                access: FileIndexAccess(
+                    hasFullDiskAccess: { true },
+                    canReadRoot: { _ in true }),
+                rebuildDebounce: .zero,
+                buildRunner: { request, output, progress in
+                    await recorder.record(request.scopes)
+                    return await FileIndexBuild.run(request: request, output: output, progress: progress)
+                })
+            defer { indexer.setEnabled(false) }
+
+            // Empty scope with Full Disk Access granted at launch must crawl nothing.
+            let emptyPolicy = FileSearchPolicy(
+                scopes: [], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: home)
+            indexer.apply(emptyPolicy)
+            indexer.setEnabled(true)
+            #expect(indexer.status == .needsScope)
+            #expect(await recorder.calls.isEmpty)
+
+            // Selecting only `alpha` must never enumerate `beta`.
+            let alphaPolicy = FileSearchPolicy(
+                scopes: [alpha.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: home)
+            indexer.apply(alphaPolicy)
+            await indexer.buildTask?.value
+            #expect(await recorder.calls == [[alpha.path]])
+            #expect(try results(in: indexer.index, matching: "alpha-only").count == 1)
+            #expect(try results(in: indexer.index, matching: "beta-secret").isEmpty)
+            #expect(indexer.index.recent(filter: .all).allSatisfy { !$0.name.contains("beta") })
+        }
+
+        @MainActor
+        @Test func changingScopeMidJobCancelsAndDiscardsStaleSnapshot() async throws {
+            let scratch = try ScratchDirectory("scope-midjob")
+            let home = try Self.canonicalDirectory(scratch)
+            let alpha = home.appending(path: "alpha")
+            let beta = home.appending(path: "beta")
+            let cacheDir = home.appending(path: "cache")
+            try Self.write(alpha.appending(path: "alpha-stale.txt"))
+            try Self.write(beta.appending(path: "beta-fresh.txt"))
+            let gate = AsyncGate()
+            let indexer = FileIndexer(
+                directory: cacheDir,
+                access: .fullDiskAccessOnly { true },
+                rebuildDebounce: .zero,
+                buildRunner: { request, output, progress in
+                    if request.scopes == [alpha.path] {
+                        await gate.signalStarted()
+                        await gate.wait()
+                    }
+                    return await FileIndexBuild.run(request: request, output: output, progress: progress)
+                })
+            defer { indexer.setEnabled(false) }
+
+            let alphaPolicy = FileSearchPolicy(
+                scopes: [alpha.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: home)
+            indexer.apply(alphaPolicy)
+            indexer.setEnabled(true)
+            await gate.waitForStart()
+
+            // Switch scope to beta while alpha build is blocked.
+            let betaPolicy = FileSearchPolicy(
+                scopes: [beta.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: home)
+            indexer.apply(betaPolicy)
+            let betaTask = try #require(indexer.buildTask)
+            gate.release()
+            await betaTask.value
+
+            #expect(try results(in: indexer.index, matching: "alpha-stale").isEmpty)
+            #expect(try results(in: indexer.index, matching: "beta-fresh").count == 1)
+
+            // Tightening exclusions on the same root immediately clears excluded titles from search & recents.
+            let session = FileSearchSession(index: indexer.index)
+            await session.search("beta-fresh")?.value
+            try #require(session.results.count == 1)
+            let excludeBeta = FileSearchPolicy(
+                scopes: [beta.path], ignorePatterns: ["beta-fresh.txt"],
+                includesHiddenFiles: false, homeDirectory: home)
+            indexer.onIndexChanged = { [weak session, weak indexer] in
+                session?.refresh(clearResults: indexer?.hasIndex != true)
+            }
+            indexer.apply(excludeBeta)
+            #expect(!indexer.hasIndex)
+            #expect(session.results.isEmpty)
+            #expect(indexer.index.recent(filter: .all).isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: cacheDir.appending(path: FileIndexSnapshot.fileName).path))
+            await indexer.buildTask?.value
+            #expect(try results(in: indexer.index, matching: "beta-fresh").isEmpty)
+            #expect(indexer.index.recent(filter: .all).isEmpty)
+
+            // Clearing scope to empty removes the snapshot from disk and reports needsScope.
+            let emptyPolicy = FileSearchPolicy(
+                scopes: [], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: home)
+            indexer.apply(emptyPolicy)
+            #expect(indexer.status == .needsScope)
+            #expect(!indexer.hasIndex)
+            #expect(!FileManager.default.fileExists(atPath: cacheDir.appending(path: FileIndexSnapshot.fileName).path))
+        }
+
+        @MainActor
+        @Test func readableSelectedFolderWorksWithoutBlanketAccessAndDropsOnLoss() async throws {
+            let scratch = try ScratchDirectory("per-root-access")
+            let home = try Self.canonicalDirectory(scratch)
+            let folder = home.appending(path: "chosen")
+            let cacheDir = home.appending(path: "cache")
+            try Self.write(folder.appending(path: "clip.mp4"))
+            let policy = FileSearchPolicy(
+                scopes: [folder.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: home)
+            let expectedRoot = policy.roots[0]
+            let accessState = AccessToggle(readable: true)
+            let indexer = FileIndexer(
+                directory: cacheDir,
+                access: FileIndexAccess(
+                    hasFullDiskAccess: { false },
+                    canReadRoot: { path in path == expectedRoot && accessState.isReadable }),
+                rebuildDebounce: .zero)
+            defer { indexer.setEnabled(false) }
+
+            indexer.apply(policy)
+            indexer.setEnabled(true)
+            await indexer.buildTask?.value
+            #expect(indexer.hasIndex)
+            #expect(try results(in: indexer.index, matching: "clip").count == 1)
+
+            // Losing per-root readability immediately drops index and snapshot.
+            accessState.isReadable = false
+            indexer.refreshAccess()
+            #expect(indexer.status == .needsAccess)
+            #expect(!indexer.hasIndex)
+            #expect(try results(in: indexer.index, matching: "clip").isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: cacheDir.appending(path: FileIndexSnapshot.fileName).path))
+
+            // Passive refresh without probing leaves needsAccess alone; explicit probe recovers.
+            accessState.isReadable = true
+            indexer.refreshAccess()
+            #expect(indexer.status == .needsAccess)
+            indexer.refreshAccess(probeRoots: true)
+            await indexer.buildTask?.value
+            #expect(indexer.hasIndex)
+            #expect(try results(in: indexer.index, matching: "clip").count == 1)
+        }
+
+        @Test func fullDiskAccessProbeFallsBackWhenTCCDatabaseIsUnavailable() throws {
+            let scratch = try ScratchDirectory("fda-probe")
+            let missing = scratch.url.appending(path: "missing-tcc.db").path
+            let blocked = scratch.url.appending(path: "blocked-tcc.db")
+            let fallback = scratch.url.appending(path: "TimeMachine.plist")
+            try Data("tcc".utf8).write(to: blocked)
+            try Data("tm".utf8).write(to: fallback)
+            let manager = FileManager.default
+            try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
+            defer { try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: blocked.path) }
+
+            let paths = Permissions.fullDiskAccessProbePaths(home: "/Users/example")
+            #expect(paths.contains("/Library/Application Support/com.apple.TCC/TCC.db"))
+            #expect(paths.contains("/Library/Preferences/com.apple.TimeMachine.plist"))
+            #expect(!Permissions.hasFullDiskAccess(probing: [missing, blocked.path]))
+            #expect(Permissions.hasFullDiskAccess(probing: [missing, blocked.path, fallback.path]))
+        }
+
+        @Test func localMediaValidationRejectsSymlinksAndRemoteURLs() throws {
+            let scratch = try ScratchDirectory("local-media-check")
+            let real = scratch.url.appending(path: "movie.mp4")
+            let link = scratch.url.appending(path: "movie-link.mp4")
+            try Data("synthetic".utf8).write(to: real)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+            let canonical = URL(filePath: try #require(try real.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath))
+            #expect(FileSearchLocalMedia.isLocalRegularFile(canonical))
+            #expect(!FileSearchLocalMedia.isLocalRegularFile(link))
+            #expect(!FileSearchLocalMedia.isLocalRegularFile(URL(string: "https://example.invalid/movie.mp4")!))
         }
 
         @Test func mappedSnapshotKeepsTheTreeAndInternsSharedNames() throws {
@@ -491,5 +692,54 @@ extension FileSearchSuite {
                 return index
             }
         }
+    }
+}
+
+private actor BuildRecorder {
+    private(set) var calls: [[String]] = []
+    func record(_ scopes: [String]) { calls.append(scopes) }
+}
+
+private actor AsyncGate {
+    private var started = false
+    private var released = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func signalStarted() {
+        started = true
+        let waiters = startWaiters
+        startWaiters = []
+        waiters.forEach { $0.resume() }
+    }
+
+    func waitForStart() async {
+        if started { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    nonisolated func release() {
+        Task { await self.markReleased() }
+    }
+
+    private func markReleased() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters = []
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private final class AccessToggle: Sendable {
+    private let value: Mutex<Bool>
+    init(readable: Bool) { value = Mutex(readable) }
+    var isReadable: Bool {
+        get { value.withLock { $0 } }
+        set { value.withLock { $0 = newValue } }
     }
 }

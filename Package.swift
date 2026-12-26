@@ -14,7 +14,8 @@ let package = Package(
     dependencies: [
         .package(path: "Packages/CalculatorEngine"),
         .package(path: "Packages/SyntaxHighlighting"),
-        .package(path: "Modules/SceneSearch")
+        .package(path: "Modules/SceneSearch"),
+        .package(path: "Modules/GemmaEmbed")
     ],
     targets: [
         .target(name: "FileIndexing"),
@@ -24,7 +25,7 @@ let package = Package(
             name: "iFinder",
             dependencies: [
                 "CalculatorEngine", "SyntaxHighlighting", "FileIndexing", "DictationCore", "ProcessIO",
-                "SceneSearch"
+                "SceneSearch", "GemmaEmbed"
             ],
             path: "iFinder",
             exclude: [

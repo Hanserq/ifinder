@@ -10,7 +10,16 @@ public struct FileSearchIgnoreList: Sendable, Equatable {
         "~/Library/Caches", "~/Library/Containers", "~/Library/Developer", "~/Library/Group Containers",
         "~/Library/Mail", "/Library/Caches", "/private/var/folders", "**/.claude/worktrees",
         "**/.codex/worktrees", "**/.cursor/worktrees", "**/.gemini/worktrees", "**/.windsurf/worktrees",
-        "**/.local/share/opencode/worktree", "**/conductor/workspaces"
+        "**/.local/share/opencode/worktree", "**/conductor/workspaces",
+        // Extra safety rules: caches, toolchains, dependencies, bundles, models, and vault storage.
+        "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+        ".nuxt", ".turbo", ".svelte-kit", ".astro", ".parcel-cache", ".gradle", ".cargo",
+        ".rustup", ".m2", ".pnpm-store", ".yarn", ".terraform", ".direnv", "vendor",
+        "bower_components", "coverage", "Carthage", ".idea", ".vscode",
+        "*.app", "*.dSYM", "*.xcarchive", "*.sparsebundle", "*.dmg", "*.iso", "*.pkg",
+        "*.gguf", "*.safetensors", "*.onnx", "*.ckpt",
+        "PrivateVault", "ContentIndex", "RaycastExtensions",
+        "~/Library/Logs", "~/Library/Saved Application State"
     ]
 
     /// A shipped rule is governed by `removedDefaults` alone, even when `added` repeats it.

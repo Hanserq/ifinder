@@ -5,12 +5,12 @@ A private macOS launcher based on the SwiftUI and AppKit source of Tinycast. Use
 ## Try the video search prototype
 
 1. Open `iFinder.xcodeproj` in Xcode 27 with Swift 6.4 or later. Select the iFinder scheme and run the Debug build on an Apple silicon Mac running macOS 26 or later.
-2. Pick a launcher shortcut in onboarding. File Search starts off. In Settings → File Search, replace the default home scope with a small local test folder **before** enabling it. The inherited filename index currently checks for Full Disk Access. Include file results in the launcher is selected by default for new settings.
+2. Pick a launcher shortcut in onboarding. File Search starts off with **no folders selected**. In Settings → File Search, add a small local test folder (and review exclusions) **while File Search is still off**, then turn File Search on. Ordinary readable folders work without Full Disk Access; macOS-protected folders (`Desktop`, `Documents`, `Downloads`, `Library`, Mail) still require permission or Full Disk Access. Include file results in the launcher is selected by default for new settings.
 3. Find a local MOV, M4V or MP4 by filename. Press ⌘K and choose **Index Video for This Session**. Wait for the completion message.
 4. Open the same launcher and type at least three characters of a visible title or recognizable image label. A matching row shows the timestamp and a short excerpt. Press Return to play from the matched frame in iFinder. Escape closes the player.
-5. Use **Remove from Scene Search** on the file to forget it. The prototype holds at most 20 videos in memory. Quitting, disabling File Search, losing access or changing the folder policy clears the scene catalog. The independent filename index persists while enabled.
+5. Use **Remove from Scene Search** on the file to forget it. The prototype holds at most 20 videos in memory. Quitting, disabling File Search, losing access, clearing scopes, or changing the folder/exclusion policy clears the scene catalog and removes stale snapshots immediately. The independent filename index persists while enabled.
 
-Scene analysis currently uses Apple Vision and AVFoundation. It can miss brief scenes and cannot yet interpret arbitrary actions or spoken dialogue. The selected future model is EmbeddingGemma 2. There are no model weights in this repository.
+Scene analysis currently uses Apple Vision and AVFoundation. It can miss brief scenes and cannot yet interpret arbitrary actions or spoken dialogue. The persistent SQLite FTS5 content index engine (`Sources/FileIndexing/Content/`) supports bounded text, code, PDF page, and Vision OCR extraction plus model-versioned Float32 vectors, and is ready to be connected to an explicit opt-in Settings toggle. The selected future model is EmbeddingGemma 2. There are no model weights in this repository.
 
 ## Development
 

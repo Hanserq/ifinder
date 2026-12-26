@@ -50,6 +50,8 @@ struct VideoSceneCatalogTests {
         let hits = FileSearchQuery.launcherResults("Tokyo", favorites: [], indexed: session.results)
         #expect(hits.map(\.id) == [fixture.file.id])
         #expect(hits.first?.moment?.timestamp == "01:24")
+        #expect(hits.first?.moment?.badgeText == "01:24")
+        #expect(hits.first?.moment?.source == "Scene match")
         #expect(hits.first?.favoriteKey == fixture.file.favoriteKey)
         await session.search("Tokyo", filter: .images)?.value
         #expect(session.results.isEmpty)

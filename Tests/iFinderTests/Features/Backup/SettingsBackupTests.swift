@@ -52,6 +52,7 @@ extension BackupSuite {
             settings.fileSearchShowInLauncher = false
             #expect(review(.pane(.fileSearch)))
             settings.fileSearchShowInLauncher = true
+            #expect(review(.pane(.fileSearch), index: .needsScope))
             #expect(review(.pane(.fileSearch), index: .needsAccess))
             #expect(!review(.pane(.fileSearch)))
             settings.hyperKey = .capsLock

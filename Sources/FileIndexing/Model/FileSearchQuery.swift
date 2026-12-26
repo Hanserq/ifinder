@@ -34,6 +34,43 @@ public enum FileSearchQuery {
         return location(in: query) != nil && terms(in: query).isEmpty
     }
 
+    private static let trailingTypeHints: [(suffix: String, filter: FileSearchFilter)] = [
+        ("video", .video), ("videos", .video), ("movie", .video), ("movies", .video),
+        ("clip", .video), ("clips", .video),
+        ("image", .images), ("images", .images), ("photo", .images), ("photos", .images),
+        ("pic", .images), ("pics", .images), ("picture", .images), ("pictures", .images),
+        ("audio", .audio), ("music", .audio), ("song", .audio), ("songs", .audio),
+        ("sound", .audio), ("sounds", .audio),
+        ("document", .documents), ("documents", .documents), ("doc", .documents), ("docs", .documents),
+        ("pdf", .documents), ("pdfs", .documents), ("text", .documents),
+        ("folder", .folders), ("folders", .folders), ("directory", .folders), ("dir", .folders),
+        ("archive", .archives), ("archives", .archives), ("zip", .archives), ("zips", .archives)
+    ]
+
+    /// Parses natural trailing type hints such as `"sunset in video"` or `"in pdf"` when no explicit
+    /// filter menu selection is active.
+    public static func applyingTypeHint(
+        _ rawQuery: String, explicitFilter: FileSearchFilter
+    ) -> (query: String, filter: FileSearchFilter) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard explicitFilter == .all, !trimmed.isEmpty, !trimmed.contains("/"), trimmed != "~" else {
+            return (trimmed, explicitFilter)
+        }
+        let lower = trimmed.lowercased()
+        for hint in trailingTypeHints {
+            if lower == "in \(hint.suffix)" {
+                return ("", hint.filter)
+            }
+            let tail = " in \(hint.suffix)"
+            if lower.hasSuffix(tail) {
+                let prefix = String(trimmed.dropLast(tail.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return (prefix, hint.filter)
+            }
+        }
+        return (trimmed, explicitFilter)
+    }
+
     public static func launcherResults(
         _ query: String, favorites: [FileSearchResult], indexed: [FileSearchResult]
     ) -> [FileSearchResult] {

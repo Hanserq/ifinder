@@ -91,6 +91,9 @@ struct RootPaletteView: View {
         case .fileSearch:
             return FileSearchScreen(
                 session: fileSearch, core: core, vm: vm, openActions: openActions)
+        case .privateVault:
+            return PrivateVaultScreen(
+                vault: core.privateVault, core: core, vm: vm, openActions: openActions)
         case .menuSearch:
             return MenuSearchScreen(session: menuSearch, core: core)
         case .switchWindows:
@@ -450,9 +453,54 @@ struct RootPaletteView: View {
             .onChange(of: vm.query) {
                 resetCompactSelection()
                 if vm.collapseQueryLineBreaks() { return }
+                // Typing `f ` in the launcher switches directly into File Search.
+                if vm.mode == .launcher, !vm.isComposing, settings.fileSearchEnabled,
+                    vm.query.hasPrefix("f ") || vm.query.hasPrefix("F ")
+                {
+                    let remainder = String(vm.query.dropFirst(2))
+                    core.fileIndexer.refreshAccess(probeRoots: true)
+                    vm.query = ""
+                    vm.push(mode: .fileSearch)
+                    if !remainder.isEmpty { vm.query = remainder }
+                    return
+                }
+                // Typing `pv ` in the launcher prompts Touch ID and opens the normal Private Vault.
+                if vm.mode == .launcher, !vm.isComposing,
+                    vm.query.count >= 3,
+                    vm.query.prefix(3).lowercased() == "pv "
+                {
+                    let remainder = String(vm.query.dropFirst(3))
+                    vm.query = ""
+                    vm.vaultFolderID = nil
+                    vm.vaultFolderSubpath = ""
+                    vm.push(mode: .privateVault)
+                    if !remainder.isEmpty { vm.query = remainder }
+                    Task { @MainActor in
+                        let unlocked = await core.privateVault.unlock(fromLauncher: true)
+                        if !unlocked, vm.mode == .privateVault {
+                            vm.query = ""
+                            if !vm.pop() { vm.prepare(mode: .launcher) }
+                        }
+                    }
+                    return
+                }
+                // Typing `PVH` inside the unlocked Private Vault reveals the Hidden Vault folder tile.
+                if vm.mode == .privateVault, !vm.isComposing, core.privateVault.status.isUnlocked,
+                    vm.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .caseInsensitiveCompare("PVH") == .orderedSame
+                {
+                    core.privateVault.revealHiddenVault()
+                    vm.query = ""
+                    land()
+                    return
+                }
+                if vm.mode == .fileSearch { vm.isBrowsingResults = false }
                 land(restoringSelection: true)
                 if vm.mode == .fileSearch { fileSearch.search(vm.query, filter: vm.fileSearchFilter) }
                 if vm.mode == .launcher { core.fileSearchCoordinator.searchFromLauncher(vm.query) }
+                core.webSuggest.update(query: vm.query, enabled: vm.mode == .launcher && !vm.isComposing)
+                core.launcherUtilities.update(
+                    query: vm.query, enabled: vm.mode == .launcher && !vm.isComposing)
                 if vm.mode == .dictionary { dictionary.lookUp(vm.query) }
                 if vm.mode == .menuSearch { menuSearch.filter(vm.query) }
                 if vm.mode == .switchWindows { windowSwitch.filter(vm.query) }
@@ -474,6 +522,11 @@ struct RootPaletteView: View {
                 land(restoringSelection: true)
                 searchFocused = !screen.hidesSearchField
                 if vm.mode != .uninstall { uninstall.cancel() }
+                if vm.mode != .privateVault {
+                    vm.vaultFolderID = nil
+                    vm.vaultFolderSubpath = ""
+                    core.privateVault.lockFromLauncher()
+                }
                 // Entering with no query is the blank screen's own request for recents.
                 if vm.mode == .fileSearch {
                     fileSearch.search(vm.query, filter: vm.fileSearchFilter)
@@ -491,8 +544,13 @@ struct RootPaletteView: View {
                 if vm.mode != .menuSearch { menuSearch.reset() }
                 if vm.mode != .switchWindows { windowSwitch.reset() }
                 if vm.mode != .meetingDetails { calendarStore.clearDetails() }
+                if vm.mode != .launcher {
+                    core.webSuggest.reset()
+                    core.launcherUtilities.reset()
+                }
                 if vm.mode != .rooms, vm.mode != .roomWindows { core.roomCoordinator.screensDidClose() }
                 if vm.mode != .extensionCommand { core.extensionCoordinator.closeScreen() }
+                core.paletteCoordinator.syncPaletteSize()
             }
             // `prepare` may change nothing else, so this still lands the list as freshly opened.
             .onChange(of: vm.resetToken) {
@@ -668,6 +726,22 @@ struct RootPaletteView: View {
                 case .clearQuery:
                     vm.query = ""
                 case .goBack:
+                    if vm.mode == .privateVault {
+                        if !vm.vaultFolderSubpath.isEmpty {
+                            let parts = vm.vaultFolderSubpath.split(separator: "/").dropLast()
+                            vm.vaultFolderSubpath = parts.joined(separator: "/")
+                            vm.selection = 0
+                            break
+                        } else if vm.vaultFolderID != nil {
+                            vm.vaultFolderID = nil
+                            vm.selection = 0
+                            break
+                        } else if core.privateVault.status.viewingHiddenVault {
+                            core.privateVault.exitHiddenVault()
+                            vm.selection = 0
+                            break
+                        }
+                    }
                     goBack()
                 case .collapsePalette:
                     vm.query = ""
@@ -826,7 +900,11 @@ struct RootPaletteView: View {
             headerGutter(width: metrics.spacing.xl)
             // One structural position: a field inside a branch loses first responder when it flips.
             headerField
-                .simultaneousGesture(TapGesture().onEnded { resetCompactSelection() })
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        resetCompactSelection()
+                        vm.isBrowsingResults = false
+                    })
             if let accessory = headerAccessory {
                 accessory.view
                 // Given room last: at the default priority it would split it with the field.
@@ -844,10 +922,40 @@ struct RootPaletteView: View {
             }
             if !isCollapsed, vm.mode == .fileSearch {
                 headerGutter(width: metrics.spacing.md)
+                Button {
+                    settings.fileSearchBlurPreviews.toggle()
+                } label: {
+                    Image(systemName: settings.fileSearchBlurPreviews ? "eye.slash.fill" : "eye")
+                        .font(.system(size: metrics.scaled(12), weight: .semibold))
+                        .foregroundStyle(
+                            settings.fileSearchBlurPreviews
+                                ? Theme.Colors.textPrimary : Theme.Colors.textSecondary)
+                        .frame(width: metrics.scaled(28), height: metrics.scaled(28))
+                        .background(
+                            RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
+                                .fill(
+                                    settings.fileSearchBlurPreviews
+                                        ? Theme.Colors.controlHover : Theme.Colors.controlSurface))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
+                                .strokeBorder(Theme.Colors.cardStroke, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help(
+                    settings.fileSearchBlurPreviews
+                        ? String(localized: "Privacy blur on — click to reveal previews")
+                        : String(localized: "Blur image and video previews"))
+                headerGutter(width: metrics.spacing.md)
+                FileSearchViewModeToggle(
+                    selection: Binding(
+                        get: { vm.fileSearchViewMode },
+                        set: { vm.fileSearchViewMode = $0 }))
+                headerGutter(width: metrics.spacing.md)
                 HeaderMenuButton(
                     title: vm.fileSearchFilter.title, systemImage: vm.fileSearchFilter.systemImage,
                     isOpen: openMenu == .fileSearchFilter,
-                    help: String(localized: "Filter by type  ⌘P"),
+                    help: String(localized: "Filter by type  ⇥ / ⌘P"),
                     action: toggleFileSearchFilter)
             }
             if !isCollapsed, vm.mode == .emoji {
@@ -981,7 +1089,10 @@ struct RootPaletteView: View {
                         isEmpty: vm.query.isEmpty && !vm.isComposing,
                         onBegan: beginDrag, onEnded: endDrag,
                         // A press that never moved was aimed at the field the handle covers.
-                        onClick: { searchFocused = true })
+                        onClick: {
+                            vm.isBrowsingResults = false
+                            searchFocused = true
+                        })
                 }
             }
     }
@@ -1022,6 +1133,16 @@ struct RootPaletteView: View {
         destructivePrimary: Bool, showActions: Bool
     ) -> some View {
         HStack(spacing: 2) {
+            if vm.mode == .fileSearch, vm.isBrowsingResults, showActions {
+                BarButton(action: { _ = core.fileSearchCoordinator.quickLookSelected() }) {
+                    HStack(spacing: metrics.spacing.sm) {
+                        Text("Quick Look")
+                            .font(metrics.typography.bar)
+                            .foregroundStyle(Theme.Colors.textSecondary)
+                        KeyCapChip(text: "Space", style: .outline)
+                    }
+                }
+            }
             if let pillLabel {
                 BarButton(action: activateSelection) {
                     HStack(spacing: metrics.spacing.sm) {
@@ -1443,6 +1564,9 @@ struct RootPaletteView: View {
         guard !screen.ownsVerticalKeys(at: selection(in: screen)) else { return .ignored }
         // Moving off a command takes its argument fields with it, so hand focus back first.
         if argumentFocused != nil { returnFocusToSearchField() }
+        if vm.mode == .fileSearch, !screen.rows.isEmpty {
+            vm.isBrowsingResults = true
+        }
         guard let next = screen.move(delta, axis: .vertical, from: selection(in: screen)) else {
             move(delta, in: screen)
             return .handled

@@ -36,24 +36,50 @@ final class FileSearchCoordinator {
             session?.refresh(clearResults: indexer?.hasIndex != true)
         }
         indexer.onRecentChanged = { [weak session] in session?.refreshRecent() }
+        indexer.onFoldersChanged = { [weak self] folders in
+            self?.core.contentIndex.refreshFolders(folders)
+        }
     }
 
     func applyEnabled() {
         appIndex.setCommandsVisible([.searchFiles], settings.fileSearchEnabled)
+        if settings.fileSearchEnabled {
+            indexer.apply(currentPolicy())
+        }
         indexer.setEnabled(settings.fileSearchEnabled)
+        applyContentSettings()
         guard !settings.fileSearchEnabled else { return }
+        clearScenes()
         session.cancel()
         if palette.mode == .fileSearch { palette.prepare(mode: .launcher) }
     }
 
     func applyPolicy() {
         clearScenes()
-        indexer.apply(
-            FileSearchPolicy(
-                scopes: settings.fileSearchScopes,
-                ignorePatterns: settings.fileSearchEffectiveIgnorePatterns,
-                includesHiddenFiles: settings.fileSearchIncludesHiddenFiles,
-                homeDirectory: FileManager.default.homeDirectoryForCurrentUser))
+        let policy = currentPolicy()
+        indexer.apply(policy)
+        core.contentIndex.apply(
+            enabled: settings.fileSearchEnabled && settings.fileContentSearchEnabled,
+            policy: policy,
+            modelPath: settings.fileContentModelPath,
+            allowBattery: settings.fileContentIndexOnBattery)
+    }
+
+    func applyContentSettings() {
+        core.contentIndex.apply(
+            enabled: settings.fileSearchEnabled && settings.fileContentSearchEnabled,
+            policy: currentPolicy(),
+            modelPath: settings.fileContentModelPath,
+            allowBattery: settings.fileContentIndexOnBattery)
+        session.refresh()
+    }
+
+    private func currentPolicy() -> FileSearchPolicy {
+        FileSearchPolicy(
+            scopes: settings.fileSearchScopes,
+            ignorePatterns: settings.fileSearchEffectiveIgnorePatterns,
+            includesHiddenFiles: settings.fileSearchIncludesHiddenFiles,
+            homeDirectory: FileManager.default.homeDirectoryForCurrentUser)
     }
 
     var showsFilesInLauncher: Bool {
@@ -101,7 +127,7 @@ final class FileSearchCoordinator {
     /// `query` is the fallback row's: the screen opens already narrowed to what was typed.
     func show(query: String = "") {
         guard settings.fileSearchEnabled else { return }
-        indexer.refreshAccess()
+        indexer.refreshAccess(probeRoots: true)
         paletteCoordinator.togglePalette(mode: .fileSearch, seeding: query.isEmpty ? nil : query)
     }
 
@@ -150,11 +176,23 @@ final class FileSearchCoordinator {
         playbackTask?.cancel()
         playbackTask = Task { [weak self] in
             guard let self else { return }
-            let valid = await core.videoScenes.isCurrent(file)
+            let valid: Bool
+            if core.videoScenes.contains(file) {
+                valid = await core.videoScenes.isCurrent(file)
+                if !valid {
+                    core.videoScenes.forget(file)
+                    session.refresh(clearResults: true)
+                }
+            } else {
+                let url = file.url
+                valid = await Task.detached(priority: .userInitiated) {
+                    FileSearchLocalMedia.withoutMaterializing {
+                        FileSearchLocalMedia.isLocalRegularFile(url)
+                    }
+                }.value
+            }
             guard !Task.isCancelled else { return }
             guard valid else {
-                core.videoScenes.forget(file)
-                session.refresh(clearResults: true)
                 core.showMessage(String(localized: "Video changed or unavailable"), tone: .danger)
                 return
             }
@@ -170,8 +208,20 @@ final class FileSearchCoordinator {
         }
     }
 
+    func clearHistory() {
+        core.fileSearchHistory.clear()
+        session.refresh(clearResults: true)
+        core.showMessage(String(localized: "Cleared file search history"))
+    }
+
     func open(_ result: FileSearchResult) {
-        if let moment = result.moment { return play(result, at: moment) }
+        core.fileSearchHistory.record(result)
+        if let moment = result.moment,
+            let pageNumber = moment.pageNumber,
+            result.url.pathExtension.lowercased() == "pdf"
+        {
+            return openPDFPage(result, pageNumber: pageNumber)
+        }
         paletteCoordinator.hidePalette(restoreFocus: false)
         Task {
             do {
@@ -186,13 +236,62 @@ final class FileSearchCoordinator {
         }
     }
 
+    private func openPDFPage(_ file: FileSearchResult, pageNumber: Int) {
+        guard FileSearchLocalMedia.isLocalRegularFile(file.url) else {
+            core.showMessage(String(localized: "File changed or unavailable"), tone: .danger)
+            return
+        }
+        paletteCoordinator.hidePalette(restoreFocus: false)
+        sceneWindow?.close()
+        let window = AppWindowController(
+            title: file.name + " · p. \(pageNumber)",
+            contentSize: CGSize(width: 820, height: 680),
+            minimumSize: CGSize(width: 420, height: 320), resizable: true,
+            activation: core.activationPolicy, closesOnEscape: true)
+        sceneWindow = window
+        window.show { PDFPageViewer(url: file.url, pageNumber: pageNumber) }
+    }
+
     func showInFinder(_ result: FileSearchResult) {
+        core.fileSearchHistory.record(result)
         paletteCoordinator.hidePalette(restoreFocus: false)
         AppLauncher.showInFinder(result.url)
     }
 
     func toggleQuickLook(_ result: FileSearchResult) {
-        windowController.quickLook.toggle(result.url)
+        core.fileSearchHistory.record(result)
+        let title: String? = result.moment.map { moment in
+            "\(result.name) · \(moment.badgeText)"
+        }
+        let startMS = result.moment?.isVideoMoment == true ? result.moment?.startMS : nil
+        windowController.quickLook.toggle(
+            result.url, title: title, startMS: startMS,
+            blurred: settings.fileSearchBlurPreviews)
+    }
+
+    func moveToVault(_ result: FileSearchResult) {
+        if core.privateVault.addFile(from: result.url, moveOriginal: true) {
+            core.videoScenes.forgetPath(result.id, isDirectory: result.isDirectory)
+            core.fileSearchHistory.removePrefix(path: result.id)
+            core.contentIndex.purgePath(result.id, isDirectory: result.isDirectory)
+            session.remove(result)
+            core.showMessage(String(localized: "Moved to Private Vault"))
+        } else {
+            core.showMessage(
+                core.privateVault.status.lastError ?? String(localized: "Couldn’t move item to vault"),
+                tone: .danger)
+        }
+    }
+
+    @discardableResult
+    func quickLookSelected() -> Bool {
+        let rows = session.results
+        let index = palette.clampedSelection(rowCount: rows.count)
+        guard rows.indices.contains(index) else { return false }
+        let result = rows[index]
+        guard QuickLookPolicy.supports(result.url, isDirectory: result.isDirectory) else { return false }
+        toggleQuickLook(result)
+        return true
     }
 
     /// macOS's own share sheet, anchored to the palette's trailing edge so the row stays beside it.
@@ -209,22 +308,26 @@ final class FileSearchCoordinator {
     }
 
     func copyPath(_ result: FileSearchResult) {
+        core.fileSearchHistory.record(result)
         Paster.copyPlainText(result.id)
         core.showMessage(String(localized: "Copied path"))
     }
 
     func copyName(_ result: FileSearchResult) {
+        core.fileSearchHistory.record(result)
         Paster.copyPlainText(result.name)
         core.showMessage(String(localized: "Copied name"))
     }
 
     /// The file itself rather than its path, so Finder and Mail paste a copy of it.
     func copyFile(_ result: FileSearchResult) {
+        core.fileSearchHistory.record(result)
         PasteboardFiles.write(result.url, to: .general)
         core.showMessage(String(localized: "Copied file"))
     }
 
     func pasteFile(_ result: FileSearchResult) {
+        core.fileSearchHistory.record(result)
         Paster.pasteFile(result.url, into: paletteCoordinator.dismissForPaste())
     }
 
@@ -235,6 +338,7 @@ final class FileSearchCoordinator {
                     try FileManager.default.trashItem(at: result.url, resultingItemURL: nil)
                 }.value
                 core.videoScenes.forget(result)
+                core.fileSearchHistory.remove(path: result.id)
                 session.remove(result)
                 core.showMessage(String(localized: "Moved to Trash"))
             } catch {

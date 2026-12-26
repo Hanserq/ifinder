@@ -194,7 +194,84 @@ final class SettingsProcessController {
         case .rebuildFileIndex:
             core.fileSearchCoordinator.rebuildIndex()
         case .refreshFileAccess:
-            core.fileIndexer.refreshAccess()
+            core.fileIndexer.refreshAccess(probeRoots: true)
+        case .scanContentIndex:
+            core.contentIndex.scanNow()
+        case .setContentIndexPaused(let paused):
+            core.contentIndex.setPaused(paused)
+        case .clearContentIndex:
+            core.contentIndex.clearIndex()
+        case .downloadEmbeddingModel(let model):
+            core.embeddingModels.download(model)
+        case .cancelEmbeddingModelDownload:
+            core.embeddingModels.cancelDownload()
+        case .removeEmbeddingModel(let model):
+            core.embeddingModels.remove(model)
+        case .refreshEmbeddingModels:
+            core.embeddingModels.refresh()
+        case .unlockVault:
+            Task { _ = await core.privateVault.unlock() }
+        case .unlockVaultWithRecovery(let code):
+            _ = core.privateVault.unlockWithRecoveryCode(code)
+        case .dismissVaultRecoveryCode:
+            core.privateVault.dismissPendingRecoveryCode()
+        case .lockVault:
+            core.privateVault.lock()
+        case .revealHiddenVault:
+            core.privateVault.revealHiddenVault()
+        case .enterHiddenVault:
+            core.privateVault.enterHiddenVault()
+        case .exitHiddenVault:
+            core.privateVault.exitHiddenVault()
+        case .moveVaultItemToKind(let id, let target):
+            core.privateVault.moveItemToVaultKind(id: id, target: target)
+        case .addVaultFile(let path, let moveOriginal, let targetVault):
+            _ = core.privateVault.addFile(
+                from: URL(filePath: path), moveOriginal: moveOriginal, targetVault: targetVault)
+        case .openVaultItem(let id, let entryID):
+            core.privateVault.open(id: id, entryID: entryID)
+        case .toggleVaultQuickLook(let id, let entryID):
+            let key = "\(id)|\(entryID ?? "")"
+            if core.privateVaultViewer.isShowing(key: key) {
+                core.privateVaultViewer.close()
+            } else {
+                core.privateVault.open(id: id, entryID: entryID)
+            }
+        case .closeVaultQuickLook:
+            core.privateVaultViewer.close()
+        case .revealVaultItem:
+            break
+        case .restoreVaultItem(let id):
+            _ = core.privateVault.restore(id: id)
+        case .deleteVaultItem(let id):
+            _ = core.privateVault.delete(id: id)
+        case .downloadNSFWModel(let model):
+            core.nsfwModels.download(model)
+        case .cancelNSFWModelDownload:
+            core.nsfwModels.cancelDownload()
+        case .removeNSFWModel(let model):
+            core.nsfwModels.remove(model)
+        case .refreshNSFWModels:
+            core.nsfwModels.refresh()
+        case .startVaultScan(let folderPath, let engine, let sensitivity):
+            core.vaultScanner.startScan(
+                folder: URL(filePath: folderPath, directoryHint: .isDirectory),
+                engine: engine, sensitivity: sensitivity)
+        case .cancelVaultScan:
+            core.vaultScanner.cancel()
+        case .clearVaultScanResults:
+            core.vaultScanner.clearResults()
+        case .moveScanCandidatesToVault(let paths, let targetVault):
+            var moved = Set<String>()
+            for path in paths {
+                let url = URL(filePath: path, directoryHint: .notDirectory)
+                if core.privateVault.addFile(from: url, moveOriginal: true, targetVault: targetVault) {
+                    moved.insert(path)
+                }
+            }
+            if !moved.isEmpty {
+                core.vaultScanner.removeCandidates(paths: moved)
+            }
         case .reloadCalendar:
             core.calendarCoordinator.applyEnabled()
         case .downloadDictationModel(let model):
@@ -238,6 +315,26 @@ final class SettingsProcessController {
                 case .mcp(let call): reply = try await performMCP(call)
                 case .backup(let call): reply = try await performBackup(call, id: id)
                 case .extensions(let call): reply = try performExtensions(call)
+                case .vaultThumbnail(let itemID, let entryID, let maxPixel):
+                    let image = await core.privateVault.generateThumbnail(
+                        itemID: itemID, entryID: entryID, maxPixel: CGFloat(maxPixel))
+                    let jpeg = image.flatMap { img -> Data? in
+                        guard let tiff = img.tiffRepresentation,
+                            let rep = NSBitmapImageRep(data: tiff)
+                        else { return nil }
+                        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78])
+                    }
+                    reply = .vaultThumbnail(jpeg)
+                case .scanCandidateThumbnail(let path, let isVideo, let timestampMS):
+                    let image = await NSFWContentScanner.makeReviewThumbnail(
+                        path: path, isVideo: isVideo, timestampMS: timestampMS)
+                    let jpeg = image.flatMap { img -> Data? in
+                        guard let tiff = img.tiffRepresentation,
+                            let rep = NSBitmapImageRep(data: tiff)
+                        else { return nil }
+                        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])
+                    }
+                    reply = .vaultThumbnail(jpeg)
                 #if DEBUG
                     case .extensionLog(let extensionID):
                         reply = .extensionLog(core.extensions.developerLog(for: extensionID))
@@ -253,7 +350,7 @@ final class SettingsProcessController {
             mirror?.flush()
             switch call {
             case .mcp, .extensions: send(makeStatus())
-            case .backup: break
+            case .backup, .vaultThumbnail, .scanCandidateThumbnail: break
             #if DEBUG
                 case .extensionLog: break
             #endif
@@ -375,6 +472,11 @@ final class SettingsProcessController {
             modifierTapsNeedAccessibility: core.hotKeys.modifierTapMonitor.needsAccessibility,
             snippetsNeedAccessibility: core.snippetListener.status == .needsAccessibility,
             fileIndex: core.fileIndexer.status,
+            contentIndex: core.contentIndex.status,
+            embeddingModels: core.embeddingModels.status,
+            nsfwModels: core.nsfwModels.status,
+            vaultScanner: core.vaultScanner.status,
+            privateVault: core.privateVault.status,
             cloudSync: MainAppStatus.CloudSync(
                 status: cloud.status, stopReason: cloud.stopReason, counts: cloud.counts,
                 waiting: cloud.waiting, setup: cloud.setup,

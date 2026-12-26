@@ -38,11 +38,13 @@ public struct SceneHit: Sendable, Equatable {
 public struct SceneEmbedding: Codable, Sendable, Equatable {
     public let startMS: Int64
     public let endMS: Int64
+    public let sampleMS: Int64?
     public let vector: [Float]
 
-    public init(startMS: Int64, endMS: Int64, vector: [Float]) {
+    public init(startMS: Int64, endMS: Int64, vector: [Float], sampleMS: Int64? = nil) {
         self.startMS = startMS
         self.endMS = endMS
+        self.sampleMS = sampleMS
         self.vector = vector
     }
 }
@@ -138,6 +140,12 @@ public struct SceneEngineConfiguration: Sendable, Equatable {
     public let embeddingWeight: Double
     /// Minimum normalized embedding similarity required to keep a record with zero lexical overlap.
     public let minimumSemanticScore: Double
+    /// Skips Vision OCR and image classification when a visual embedding model handles retrieval.
+    public let skipVisionAnalysis: Bool
+    /// Skips near-identical consecutive frames (paused/static/fade shots) via a fast 16x16 luma grid.
+    public let skipDuplicateFrames: Bool
+    /// Uses sequential `AVAssetReader` decoding for short clips and keyframe-tolerant seeking for long videos.
+    public let useFastDecoding: Bool
 
     public static let `default` = SceneEngineConfiguration()
 
@@ -150,7 +158,10 @@ public struct SceneEngineConfiguration: Sendable, Equatable {
         maxLabelsPerFrame: Int = 8,
         maxExcerptLength: Int = 160,
         embeddingWeight: Double = 0.45,
-        minimumSemanticScore: Double = 0.50
+        minimumSemanticScore: Double = 0.50,
+        skipVisionAnalysis: Bool = false,
+        skipDuplicateFrames: Bool = false,
+        useFastDecoding: Bool = false
     ) {
         self.sampleIntervalMS = max(100, sampleIntervalMS)
         self.maxSamples = max(1, maxSamples)
@@ -161,6 +172,9 @@ public struct SceneEngineConfiguration: Sendable, Equatable {
         self.maxExcerptLength = max(24, maxExcerptLength)
         self.embeddingWeight = min(1, max(0, embeddingWeight))
         self.minimumSemanticScore = min(1, max(0, minimumSemanticScore))
+        self.skipVisionAnalysis = skipVisionAnalysis
+        self.skipDuplicateFrames = skipDuplicateFrames
+        self.useFastDecoding = useFastDecoding
     }
 }
 

@@ -1,6 +1,37 @@
 import FileIndexing
 import Foundation
 
+enum FileSearchViewMode: String, CaseIterable, Identifiable, Sendable {
+    case list
+    case grid
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .list: "list.bullet"
+        case .grid: "square.grid.2x2"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .list: String(localized: "List View")
+        case .grid: String(localized: "Grid View")
+        }
+    }
+
+    private static let defaultsKey = "fileSearchViewMode"
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: defaultsKey).flatMap(Self.init(rawValue:)) ?? .grid
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
 extension FileSearchFilter {
     var title: String {
         switch self {

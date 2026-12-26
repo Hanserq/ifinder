@@ -2,8 +2,12 @@ import Foundation
 
 /// The configured scopes are the crawl roots: only what lies under one is indexed or searched.
 public enum FileSearchScope {
-    /// Stored tilde-abbreviated, so a backup stays portable.
-    public static let defaultScopes = ["~"]
+    /// Empty by default so enabling File Search never crawls the entire home folder implicitly.
+    public static let defaultScopes: [String] = []
+
+    public static func isHome(_ scope: String, homeDirectory: URL) -> Bool {
+        expand(scope, homeDirectory: homeDirectory).path == homeDirectory.standardizedFileURL.path
+    }
 
     public static func expand(_ scope: String, homeDirectory: URL) -> URL {
         guard scope.hasPrefix("~") else {

@@ -108,9 +108,13 @@ enum SettingsSearchCatalog {
     static let entries: [SettingsSearchEntry] =
         general + iCloudSync + applications + systemSettings + systemActions + commands + quicklinks
         + appleShortcuts + fallbacks + widgets + clipboard + permissions + snippets + fileSearch
-        + windowManagement
+        + privateVault + windowManagement
         + navigation + notes + calendar + emoji + ai + quickActions + dictation + extensions
         + backup + about
+
+    private static let privateVault: [SettingsSearchEntry] = [
+        .init(pane: .privateVault, keywords: ["vault", "private", "touch id", "lock", "hidden", "folder"])
+    ]
 
     private static let general: [SettingsSearchEntry] = [
         .init(pane: .general, keywords: ["preferences", "settings"]),
@@ -414,6 +418,9 @@ enum SettingsSearchCatalog {
         .init(
             group: .fileSearchIndex, "File index",
             keywords: ["rebuild", "refresh", "reindex", "indexed files"]),
+        .init(
+            .fileSearchContent, "Search inside files & video scenes",
+            keywords: ["content", "pdf", "ocr", "video", "scenes", "embedding", "gemma", "deep digger", "model"]),
         .init(
             group: .fileSearchCommands, "File search commands",
             keywords: ["shortcut", "launcher"]),

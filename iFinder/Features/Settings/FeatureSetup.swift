@@ -63,7 +63,8 @@ enum SetupFeature: Hashable, Codable, Sendable {
     ) -> Bool {
         if needsSetup(settings: settings, visibility: visibility) { return true }
         switch self {
-        case .pane(.fileSearch): return fileIndex == .needsAccess || !settings.fileSearchShowInLauncher
+        case .pane(.fileSearch):
+            return fileIndex == .needsAccess || fileIndex == .needsScope || !settings.fileSearchShowInLauncher
         case .pane(.windowManagement), .pane(.snippets): return !hasAppControl
         case .hyperKey: return hyperKey != .active
         case .modifierShortcuts: return modifierTapsNeedAccessibility

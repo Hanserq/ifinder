@@ -125,20 +125,37 @@ enum Permissions {
         IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
 
-    /// Full Disk Access has no prompt and no API; opening a file it guards is the only probe.
+    /// Full Disk Access has no prompt and no API; opening files it guards is the only probe.
     static func hasFullDiskAccess() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let guarded = [
+        return hasFullDiskAccess(probing: fullDiskAccessProbePaths(home: home))
+    }
+
+    /// Probes only non-prompting paths guarded by Full Disk Access (never Desktop/Documents/Contacts).
+    static func fullDiskAccessProbePaths(home: String) -> [String] {
+        [
             home + "/Library/Application Support/com.apple.TCC/TCC.db",
-            // macOS 27 has no per-user TCC.db, so only the system one can answer there.
-            "/Library/Application Support/com.apple.TCC/TCC.db"
+            // macOS 27 moved the per-user TCC.db into a SIP-protected container.
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            // Fallback when direct TCC.db reads are denied on macOS 27.3+.
+            "/Library/Preferences/com.apple.TimeMachine.plist"
         ]
-        return guarded.contains { path in
+    }
+
+    static func hasFullDiskAccess(probing paths: [String]) -> Bool {
+        paths.contains { path in
             let descriptor = open(path, O_RDONLY | O_CLOEXEC)
             guard descriptor >= 0 else { return false }
             close(descriptor)
             return true
         }
+    }
+
+    static func canReadDirectory(_ path: String) -> Bool {
+        let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        close(descriptor)
+        return true
     }
 
     @MainActor

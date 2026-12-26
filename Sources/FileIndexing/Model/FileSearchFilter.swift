@@ -23,6 +23,13 @@ public enum FileSearchFilter: CaseIterable, Sendable {
         }
     }
 
+    public func accepts(_ result: FileSearchResult) -> Bool {
+        guard self != .all else { return true }
+        let type = Self.contentType(
+            extension: result.url.pathExtension, isDirectory: result.isDirectory)
+        return accepts(contentType: type, isDirectory: result.isDirectory)
+    }
+
     func accepts(contentType: UTType?, isDirectory: Bool) -> Bool {
         guard self != .all else { return true }
         // An unresolved type is only ever a plain directory: everything else carries one.

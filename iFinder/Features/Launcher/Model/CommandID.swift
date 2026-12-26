@@ -51,13 +51,13 @@ enum CommandID: String, CaseIterable, Codable, Sendable {
     case quit = "command:quit"
 
     static let defaultCompactBarCommands: [CommandID] = [
-        .clipboardHistory, .searchEmoji, .searchFiles, .searchQuicklinks
+        .clipboardHistory
     ]
 
-    static let compactBarOptions: [CommandID] =
-        defaultCompactBarCommands + [
-            .searchSnippets, .showNotes, .mySchedule, .quickAI
-        ]
+    static let compactBarOptions: [CommandID] = [
+        .clipboardHistory, .searchEmoji, .searchFiles, .searchQuicklinks,
+        .searchSnippets, .showNotes, .mySchedule, .quickAI
+    ]
 
     static let compactBarLimit = 4
 

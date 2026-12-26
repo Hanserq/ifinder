@@ -47,6 +47,16 @@ final class PaletteState {
         didSet { if oldValue != clipboardFilter { restoredRow = nil } }
     }
     var fileSearchFilter: FileSearchFilter = .all
+    var vaultFolderID: String?
+    var vaultFolderSubpath: String = ""
+    var fileSearchViewMode: FileSearchViewMode = FileSearchViewMode.load() {
+        didSet {
+            guard oldValue != fileSearchViewMode else { return }
+            fileSearchViewMode.save()
+        }
+    }
+    /// True after arrowing into or clicking results in File Search so bare Space triggers Quick Look.
+    var isBrowsingResults = false
     var emojiCategoryFilter: EmojiCategoryFilter = .all
     /// Nil means the configured default; zoom only overrides it for this picker session.
     var emojiGridColumnsOverride: EmojiGridColumns?
@@ -218,6 +228,7 @@ final class PaletteState {
         argumentEntryID = nil
         clipboardFilter = .all
         fileSearchFilter = .all
+        isBrowsingResults = false
         emojiCategoryFilter = .all
         emojiGridColumnsOverride = nil
         forceExpanded = false

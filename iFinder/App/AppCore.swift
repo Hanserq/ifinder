@@ -57,9 +57,33 @@ final class AppCore {
     let palette = PaletteState()
     @ObservationIgnored private(set) lazy var widgets = WidgetCoordinator(core: self)
     let fileIndexer = FileIndexer()
+    let contentIndex = ContentIndexService()
+    let embeddingModels = EmbeddingModelManager()
+    let nsfwModels = NSFWModelManager()
+    let fileSearchHistory = FileSearchHistoryStore()
+    let privateVault = PrivateVaultService()
+    let privateVaultViewer = PrivateVaultViewerController()
+    @ObservationIgnored private(set) lazy var vaultScanner = NSFWContentScanner(
+        gemmaEngine: contentIndex.gemmaEngine,
+        nsfwModels: nsfwModels,
+        embeddingModelPathProvider: { [unowned settings = self.settings] in
+            settings.fileContentModelPath
+        })
+    let webSuggest = WebSuggestService()
+    let launcherUtilities = LauncherUtilitiesService()
     @ObservationIgnored private(set) lazy var videoScenes = VideoSceneCatalog(files: fileIndexer.index)
     @ObservationIgnored private(set) lazy var fileSearch = FileSearchSession(
-        index: fileIndexer.index, videos: videoScenes)
+        index: fileIndexer.index,
+        videos: videoScenes,
+        contentSearch: { [unowned contentIndex = self.contentIndex] query, filter in
+            await contentIndex.search(query: query, filter: filter)
+        },
+        recentHistory: { [unowned fileSearchHistory = self.fileSearchHistory] filter in
+            fileSearchHistory.recent(filter: filter)
+        },
+        projectDirs: { [unowned settings = self.settings] in
+            settings.fileSearchProjectDirs
+        })
     let dictionary = DictionarySession()
     let menuSearch = MenuSearchSession()
     let windowSwitch = WindowSwitchSession()
@@ -432,10 +456,28 @@ final class AppCore {
             }
 
             clipboardCoordinator.applyEnabled()
+            privateVault.onItemVaulted = { [weak self] path, isDirectory in
+                guard let self else { return }
+                self.contentIndex.purgePath(path, isDirectory: isDirectory)
+                self.videoScenes.forgetPath(path, isDirectory: isDirectory)
+                self.fileSearchHistory.removePrefix(path: path)
+            }
+            privateVault.onOpenViewer = { [weak self] key, title, fileName, payload in
+                guard let self else { return }
+                self.privateVaultViewer.show(
+                    key: key, title: title, fileName: fileName, payload: payload, activation: self.activationPolicy)
+            }
+            privateVault.onLocked = { [weak self] in
+                self?.privateVaultViewer.close()
+                self?.vaultScanner.clearResults()
+            }
+            embeddingModels.onModelsChanged = { [weak self] in
+                self?.fileSearchCoordinator.applyContentSettings()
+            }
+            fileSearchCoordinator.applyPolicy()
             fileSearchCoordinator.applyEnabled()
             windowSwitchCoordinator.applyEnabled()
             menuSearchCoordinator.applyEnabled()
-            fileSearchCoordinator.applyPolicy()
             notesCoordinator.applyEnabled()
             aiChatCoordinator.applyEnabled()
             planUsageCoordinator.applyEnabled()
@@ -948,6 +990,12 @@ final class AppCore {
                 _ = $0.fileSearchIgnorePatterns
                 _ = $0.fileSearchRemovedDefaultPatterns
             }, reproject: { $0.fileSearchCoordinator.applyPolicy() })
+        track(
+            {
+                _ = $0.fileContentSearchEnabled
+                _ = $0.fileContentModelPath
+                _ = $0.fileContentIndexOnBattery
+            }, reproject: { $0.fileSearchCoordinator.applyContentSettings() })
         track({ _ = $0.snippetsEnabled }, reproject: { $0.snippetCoordinator.applySnippetsEnabled() })
         // Not a feature switch, but the same re-projection: a combo has the chord's ⇧ bit baked in.
         track({ _ = $0.hyperKeyIncludesShift }, reproject: { $0.applyHyperChord() })

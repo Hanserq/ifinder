@@ -29,6 +29,36 @@ enum SettingsAction: Codable, Sendable {
     case clearClipboardHistory
     case rebuildFileIndex
     case refreshFileAccess
+    case scanContentIndex
+    case setContentIndexPaused(Bool)
+    case clearContentIndex
+    case downloadEmbeddingModel(EmbeddingModelID)
+    case cancelEmbeddingModelDownload
+    case removeEmbeddingModel(EmbeddingModelID)
+    case refreshEmbeddingModels
+    case unlockVault
+    case unlockVaultWithRecovery(String)
+    case dismissVaultRecoveryCode
+    case lockVault
+    case revealHiddenVault
+    case enterHiddenVault
+    case exitHiddenVault
+    case moveVaultItemToKind(String, PrivateVaultService.VaultKind)
+    case addVaultFile(String, moveOriginal: Bool, targetVault: PrivateVaultService.VaultKind?)
+    case openVaultItem(String, entryID: String?)
+    case toggleVaultQuickLook(String, entryID: String?)
+    case closeVaultQuickLook
+    case revealVaultItem(String)
+    case restoreVaultItem(String)
+    case deleteVaultItem(String)
+    case downloadNSFWModel(NSFWModelID)
+    case cancelNSFWModelDownload
+    case removeNSFWModel(NSFWModelID)
+    case refreshNSFWModels
+    case startVaultScan(folderPath: String, engine: NSFWScanEngine, sensitivity: Double)
+    case cancelVaultScan
+    case clearVaultScanResults
+    case moveScanCandidatesToVault([String], targetVault: PrivateVaultService.VaultKind)
     case reloadCalendar
     case downloadDictationModel(DictationModel)
     case removeDictationModel(DictationModel)

@@ -11,6 +11,20 @@ import Testing
 
 @Suite("Persistent content index")
 struct ContentIndexTests {
+    @Test func acceleratedNormalizationRejectsInvalidVectorsAndPreservesDirection() throws {
+        for bad: [Float] in [[], [0, 0], [.nan, 1], [1, .infinity], [-.infinity]] {
+            #expect(ContentIndexStore.normalize(bad) == nil)
+        }
+        for v: [Float] in [[.leastNonzeroMagnitude], [.greatestFiniteMagnitude, 1], [3, -4],
+                           (0..<769).map { Float($0 % 17 - 8) }] {
+            let expectedNorm = v.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
+            let result = try #require(ContentIndexStore.normalize(v))
+            #expect(result.count == v.count)
+            #expect(zip(result, v).allSatisfy { abs($0 - Float(Double($1) / expectedNorm)) < 0.000001 })
+        }
+    }
+
+
     @Test func damagedModelBytesAreRejectedBeforeLoading() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: UUID().uuidString)

@@ -7,6 +7,23 @@ extension ClipboardSuite {
     @MainActor
     @Suite("Search")
     struct ClipboardSearchTests {
+        @Test func preparedSearchKeepsLocalizedResultsForShortQueriesAndUnicode() {
+            let samples = [
+                "", "REPort draft", "rEpOrT", "foo-123.PDF", "Report\r\nDraft", "x\u{0}y",
+                "Café", "cafe\u{301}", "नमस्ते", "বাংলা", "İstanbul", "東京", "👩‍💻 test",
+                String(repeating: "a", count: 128)
+            ]
+            for term in ["", "r", "re", "PORT", "123", ".", "é", "I", "東", "👩‍💻", "xy", "draft",
+                         String(repeating: "a", count: 65)] {
+                let matcher = ClipboardTextQuery(term)
+                #expect(!matcher.matches(nil))
+                for sample in samples {
+                    #expect(matcher.matches(sample) == sample.localizedCaseInsensitiveContains(term))
+                }
+            }
+        }
+
+
         nonisolated private static let queries = [
             "", " ", "a", "al", "common", "invoice", "rare", "absent-value",
             "COMMON", "café", "日本語", "say \"yes\"", "  common  ", "pdf"

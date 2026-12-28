@@ -27,11 +27,13 @@ enum FuzzyMatch {
         fileprivate let text: String
         /// Folded once too: the subsequence pass needs random access on every candidate.
         fileprivate let characters: [Character]
+        fileprivate let ascii: [UInt8]?
         var isEmpty: Bool { text.isEmpty }
 
         init(_ raw: String) {
             text = SearchNormalization.fold(raw)
             characters = Array(text)
+            ascii = byteCompatible(text) ? Array(text.utf8) : nil
         }
     }
 
@@ -39,11 +41,19 @@ enum FuzzyMatch {
     struct Candidate: Sendable {
         let text: String
         fileprivate let length: Int
+        fileprivate let isASCII: Bool
 
         init(_ raw: String) {
             text = SearchNormalization.fold(raw)
-            length = text.count
+            isASCII = byteCompatible(text)
+            length = isASCII ? text.utf8.count : text.count
         }
+    }
+
+    // CRLF is a single Character despite containing two ASCII bytes. Restrict the
+    // shortcut to printable text so offsets stay identical to the Character path.
+    private static func byteCompatible(_ text: String) -> Bool {
+        text.utf8.allSatisfy { (32...126).contains($0) }
     }
 
     /// The tier a query hits a candidate at, with the geometry `SearchRelevance.shape` reads.
@@ -56,6 +66,14 @@ enum FuzzyMatch {
     }
 
     static func match(_ query: Query, candidate: Candidate) -> Match? {
+        if candidate.isASCII, let needle = query.ascii, !needle.isEmpty {
+            var text = candidate.text
+            return text.withUTF8 { matchASCII(needle, in: $0) }
+        }
+        return matchCharacters(query, candidate: candidate)
+    }
+
+    static func matchCharacters(_ query: Query, candidate: Candidate) -> Match? {
         let q = query.text
         let c = candidate.text
         let length = candidate.length
@@ -93,6 +111,40 @@ enum FuzzyMatch {
 
     static func score(_ query: Query, candidate: Candidate) -> Int? {
         match(query, candidate: candidate).map(rawScore)
+    }
+
+    private static func matchASCII(_ q: [UInt8], in text: UnsafeBufferPointer<UInt8>) -> Match? {
+        guard text.count >= q.count else { return nil }
+        func boundary(_ i: Int) -> Bool {
+            guard i > 0 else { return true }
+            let byte = text[i - 1]
+            return !(97...122).contains(byte) && !(48...57).contains(byte)
+        }
+        // Literal hits always outrank subsequences, including a later literal hit.
+        for i in 0...(text.count - q.count) where text[i] == q[0] {
+            guard text[i..<(i + q.count)].elementsEqual(q) else { continue }
+            let tier: Tier
+            if i == 0 { tier = text.count == q.count ? .exact : .prefix }
+            else { tier = boundary(i) ? .wordStart : .substring }
+            return Match(
+                tier: tier, offset: i, queryLength: q.count, candidateLength: text.count, spread: 0)
+        }
+        var matched = 0
+        var run = 0
+        var previous = -2
+        var spread = 0
+        for i in text.indices where text[i] == q[matched] {
+            run = i == previous + 1 ? run + 1 : 0
+            spread += 1 + run * 3 + (i == 0 ? 12 : boundary(i) ? 8 : 0)
+            previous = i
+            matched += 1
+            if matched == q.count {
+                return Match(
+                    tier: .subsequence, offset: 0, queryLength: q.count,
+                    candidateLength: text.count, spread: spread)
+            }
+        }
+        return nil
     }
 
     /// For callers that rank one field and want a single ordering, not a role-aware one.

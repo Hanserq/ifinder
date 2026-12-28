@@ -252,6 +252,7 @@ public final class FileIndexSnapshot: @unchecked Sendable {
     ) throws {
         var layout = Layout(capacity: roots.count + crawl.reduce(0) { $0 + $1.entries.count })
         layout.lay(crawl, roots: roots)
+        layout.finishNames()
         try layout.write(eventID: eventID, fingerprint: fingerprint, to: url)
     }
 
@@ -266,12 +267,17 @@ public final class FileIndexSnapshot: @unchecked Sendable {
         var subtreeEnd: [UInt32] = []
         var blockStart: [UInt32] = []
         var blockOwner: [UInt32] = []
-        var ids: [[UInt8]: UInt32] = [:]
+        // One-based name IDs. Keep the keys in the snapshot's own byte buffer.
+        var slots: [UInt32]
+        var overflow: [[UInt8]: UInt32] = [:]
         var nameEnd: [UInt32] = []
         var nameMask: [UInt64] = []
         var names: [UInt8] = []
 
         init(capacity: Int) {
+            var bucketCount = 1
+            while bucketCount < capacity * 2 { bucketCount <<= 1 }
+            slots = [UInt32](repeating: 0, count: bucketCount)
             directoryBits = [UInt64](repeating: 0, count: (capacity + 63) / 64)
             nameID.reserveCapacity(capacity)
             mtime.reserveCapacity(capacity)
@@ -295,14 +301,53 @@ public final class FileIndexSnapshot: @unchecked Sendable {
         }
 
         private mutating func intern(_ name: UnsafeBufferPointer<UInt8>) -> UInt32 {
+            var hash = Hasher()
+            hash.combine(bytes: UnsafeRawBufferPointer(name))
+            let mask = slots.count - 1
+            var slot = hash.finalize() & mask
+            // Bound probing even on unusual clusters. Once a cluster fills, the same
+            // name always reaches the overflow table because slots are never removed.
+            for _ in 0..<32 {
+                let stored = slots[slot]
+                if stored == 0 {
+                    let id = store(name)
+                    slots[slot] = id + 1
+                    return id
+                }
+                let id = Int(stored - 1)
+                let start = id == 0 ? 0 : Int(nameEnd[id - 1])
+                let end = Int(nameEnd[id])
+                if end - start == name.count && names[start..<end].elementsEqual(name) {
+                    return stored - 1
+                }
+                slot = (slot + 1) & mask
+            }
             let key = Array(name)
-            if let id = ids[key] { return id }
+            if let id = overflow[key] { return id }
+            let id = store(name)
+            overflow[key] = id
+            return id
+        }
+
+        private mutating func store(_ name: UnsafeBufferPointer<UInt8>) -> UInt32 {
             let id = UInt32(nameEnd.count)
-            ids[key] = id
             names.append(contentsOf: name)
             nameEnd.append(UInt32(names.count))
-            nameMask.append(FileSearchQuery.nameMask(name))
             return id
+        }
+
+        mutating func finishNames() {
+            slots = []
+            overflow = [:]
+            nameMask.reserveCapacity(nameEnd.count)
+            names.withUnsafeBufferPointer { raw in
+                var start = 0
+                for offset in nameEnd {
+                    let end = Int(offset)
+                    nameMask.append(FileSearchQuery.nameMask(.init(rebasing: raw[start..<end])))
+                    start = end
+                }
+            }
         }
 
         mutating func lay(_ crawl: [FileIndexCrawler.Listing], roots: [(path: String, prior: Int8)]) {

@@ -8,6 +8,50 @@ import Testing
 extension FileSearchSuite {
     @Suite("Index")
     struct FileIndexTests {
+        @Test func compactNamesKeepRawSpellingAndShareOnlyByteIdenticalNames() throws {
+            let scratch = try ScratchDirectory("index-shared-names")
+            let output = scratch.url.appending(path: "index")
+            let names = ["Report", "report", "é", "e\u{301}", "folder.txt", "東京", "👩‍💻"]
+                + (0..<2048).map { "prefix-\($0)-suffix.txt" }
+            var listing = FileIndexCrawler.Listing()
+            for name in names {
+                listing.entries.append(.init(
+                    nameStart: UInt32(listing.names.count), nameLength: UInt16(name.utf8.count),
+                    isDirectory: false, prior: 0, mtime: 1, child: FileIndexCrawler.none))
+                listing.names.append(contentsOf: name.utf8)
+            }
+            try FileIndexSnapshot.write(
+                [listing, listing], roots: [("/one", 0), ("/two", 0)], eventID: 1,
+                fingerprint: 1, to: output)
+            let index = try #require(FileIndexSnapshot(contentsOf: output))
+            #expect(index.nameCount == names.count + 2)
+            let sorted = names.map { Array($0.utf8) }.sorted { $0.lexicographicallyPrecedes($1) }
+            for i in sorted.indices {
+                let id = index.nameID[i + 2]
+                guard id == index.nameID[i + 2 + names.count],
+                    index.name(id: Int(id)).elementsEqual(sorted[i]),
+                    index.nameMask[Int(id)] == FileSearchQuery.nameMask(index.name(id: Int(id)))
+                else {
+                    Issue.record("Wrong name or mask at row \(i)")
+                    return
+                }
+            }
+        }
+
+        @Test func boundedRankingAgreesWithFullSortIncludingTies() {
+            for limit in [0, 1, 5, 20, 200] {
+                var top = TopHits(limit: limit)
+                let indices = (0..<3000).map { ($0 * 7919) % 3000 }
+                func score(_ i: Int) -> Int { (i * 37) % 17 - 8 }
+                for i in indices { top.insert(score(i), i) }
+                let expected = indices.sorted {
+                    score($0) == score($1) ? $0 < $1 : score($0) > score($1)
+                }
+                #expect(top.best.map(\.index) == Array(expected.prefix(limit)))
+            }
+        }
+
+
         @Test func theBundledHelperDistinguishesAnEmptyFolderFromAFailedListing() async throws {
             let scratch = try ScratchDirectory("file-index-access")
             let root = scratch.url.appending(path: "scope")

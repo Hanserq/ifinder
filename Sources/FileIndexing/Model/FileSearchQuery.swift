@@ -145,11 +145,12 @@ public enum FileSearchQuery {
 
     static func mask<Bytes: Sequence<UInt8>>(of bytes: Bytes) -> UInt64 {
         var mask: UInt64 = 0
-        for byte in bytes { mask |= bit(byte) }
+        for byte in bytes { mask |= byteBits[Int(byte)] }
         return mask
     }
 
-    @inline(__always)
+    private static let byteBits = (UInt8.min...UInt8.max).map(bit)
+
     private static func bit(_ byte: UInt8) -> UInt64 {
         switch byte {
         case 0x61...0x7A: return 1 << UInt64(byte - 0x61)

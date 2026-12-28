@@ -83,7 +83,46 @@ struct ClipboardItem: Identifiable, Hashable, Sendable {
 
     /// Case-insensitive substring match: how the store filters without FTS.
     func matches(_ query: String) -> Bool {
-        text?.localizedCaseInsensitiveContains(query) ?? false
+        ClipboardTextQuery(query).matches(text)
+    }
+}
+
+/// Prepare once per scan. Localized matching remains authoritative for other
+/// languages, control characters, Unicode and longer needles.
+struct ClipboardTextQuery {
+    let raw: String
+    private let needle: [UInt8]?
+
+    init(_ raw: String, locale: Locale = .current) {
+        self.raw = raw
+        if locale.language.languageCode?.identifier == "en", !raw.isEmpty,
+            raw.utf8.count <= 64, raw.utf8.allSatisfy({ (32...126).contains($0) })
+        {
+            needle = raw.utf8.map(Self.lower)
+        } else {
+            needle = nil
+        }
+    }
+
+    func matches(_ value: String?) -> Bool {
+        guard var text = value else { return false }
+        if let needle, let found = text.withUTF8({ Self.contains($0, needle) }) { return found }
+        return text.localizedCaseInsensitiveContains(raw)
+    }
+
+    private static func lower(_ byte: UInt8) -> UInt8 {
+        byte &- 65 < 26 ? byte | 32 : byte
+    }
+
+    private static func contains(_ text: UnsafeBufferPointer<UInt8>, _ needle: [UInt8]) -> Bool? {
+        guard text.allSatisfy({ (32...126).contains($0) }) else { return nil }
+        guard text.count >= needle.count else { return false }
+        for i in 0...(text.count - needle.count) where lower(text[i]) == needle[0] {
+            var j = 1
+            while j < needle.count && lower(text[i + j]) == needle[j] { j += 1 }
+            if j == needle.count { return true }
+        }
+        return false
     }
 }
 
@@ -666,7 +705,8 @@ final class ClipboardStore {
     private func unfiltered(_ q: String, filter: ClipboardFilter) -> [ClipboardItem] {
         guard !q.isEmpty else { return orderedItems }
         // Pins are matched in memory: all resident, and the LIMIT would otherwise drop one.
-        let ordinary = pinnedItems.filter { $0.matches(q) } + runSearch(q).filter { !$0.isPinned }
+        let matcher = ClipboardTextQuery(q)
+        let ordinary = pinnedItems.filter { matcher.matches($0.text) } + runSearch(matcher).filter { !$0.isPinned }
         guard !textSearchMatches.isEmpty else { return ordinary }
         let ordinaryIDs = Set(ordinary.map(\.id))
         let additional = textSearchMatches.filter { !ordinaryIDs.contains($0.id) }
@@ -680,9 +720,10 @@ final class ClipboardStore {
         return pins + unpinned + extra
     }
 
-    private func runSearch(_ q: String) -> [ClipboardItem] {
+    private func runSearch(_ matcher: ClipboardTextQuery) -> [ClipboardItem] {
+        let q = matcher.raw
         // Trigram FTS needs ≥3 characters; shorter queries filter the in-memory window.
-        guard let stmt = searchStmt, q.count >= 3 else { return fallbackSearch(q) }
+        guard let stmt = searchStmt, q.count >= 3 else { return fallbackSearch(matcher) }
         let match = "\"" + q.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         sqlite3_bind_text(stmt, 1, match, -1, SQLITE_TRANSIENT)
         var results: [ClipboardItem] = []
@@ -693,7 +734,7 @@ final class ClipboardStore {
         }
         sqlite3_reset(stmt)
         sqlite3_clear_bindings(stmt)
-        return status == SQLITE_DONE ? results : fallbackSearch(q)
+        return status == SQLITE_DONE ? results : fallbackSearch(matcher)
     }
 
     private func invalidateSearch(preservingMatches: Bool = false) {
@@ -767,6 +808,7 @@ final class ClipboardStore {
         defer { sqlite3_close_v2(db) }
         sqlite3_exec(db, "PRAGMA cache_size=-2048", nil, nil, nil)
         sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        let matcher = ClipboardTextQuery(query)
         let isShort = query.count < 3
         let kind = filter == .image ? "i.kind = 'image'" : filter == .file ? "i.kind = 'file'" : "1"
         let columns = "i.id, i.kind, i.text, i.image_path, i.created_at, i.source_app, i.pinned_at"
@@ -807,7 +849,7 @@ final class ClipboardStore {
             guard let item = row(stmt) else { continue }
             if let residentIDs, !residentIDs.contains(item.id) { continue }
             if isShort || item.isPinned,
-                columnString(stmt, 7)?.localizedCaseInsensitiveContains(query) != true
+                !matcher.matches(columnString(stmt, 7))
             {
                 continue
             }
@@ -820,8 +862,8 @@ final class ClipboardStore {
 
     // MARK: - Private
 
-    private func fallbackSearch(_ q: String) -> [ClipboardItem] {
-        items.filter { $0.matches(q) }
+    private func fallbackSearch(_ matcher: ClipboardTextQuery) -> [ClipboardItem] {
+        items.filter { matcher.matches($0.text) }
     }
 
     private var orderedItems: [ClipboardItem] {

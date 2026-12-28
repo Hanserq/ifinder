@@ -351,9 +351,7 @@ public final class FileIndex: Sendable {
             scan(range, &top)
             gathered.append(top.best)
         }
-        let hits = gathered.hits.sorted { left, right in
-            left.score != right.score ? left.score > right.score : left.index < right.index
-        }
+        let hits = gathered.hits.sorted { $0.precedes($1) }
         return Array(hits.prefix(limit))
     }
 
@@ -552,28 +550,51 @@ private func parentPath(of path: String) -> String {
     return slash == path.startIndex ? "/" : String(path[..<slash])
 }
 
-private struct TopHits {
+/// The worst retained candidate stays at the root. Keep earlier rows on a tie,
+/// matching the stable sort used by the final merge.
+struct TopHits {
     struct Hit: Sendable {
         let score: Int
         let index: Int
+
+        func precedes(_ other: Hit) -> Bool {
+            score != other.score ? score > other.score : index < other.index
+        }
     }
 
     let limit: Int
     private var hits: [Hit] = []
-    private var floor = Int.min
 
     init(limit: Int) { self.limit = limit }
 
     mutating func insert(_ score: Int, _ index: Int) {
-        guard score > floor else { return }
-        hits.append(Hit(score: score, index: index))
-        guard hits.count >= limit * 4 else { return }
-        hits.sort { $0.score > $1.score }
-        hits.removeSubrange(limit...)
-        floor = hits[limit - 1].score
+        guard limit > 0 else { return }
+        let hit = Hit(score: score, index: index)
+        if hits.count < limit {
+            var slot = hits.count
+            hits.append(hit)
+            while slot > 0 {
+                let parent = (slot - 1) / 2
+                guard hits[parent].precedes(hit) else { break }
+                hits[slot] = hits[parent]
+                slot = parent
+            }
+            hits[slot] = hit
+            return
+        }
+        guard hit.precedes(hits[0]) else { return }
+        var slot = 0
+        while slot * 2 + 1 < limit {
+            var child = slot * 2 + 1
+            if child + 1 < limit && hits[child].precedes(hits[child + 1]) { child += 1 }
+            guard hit.precedes(hits[child]) else { break }
+            hits[slot] = hits[child]
+            slot = child
+        }
+        hits[slot] = hit
     }
 
-    var best: [Hit] { Array(hits.sorted { $0.score > $1.score }.prefix(limit)) }
+    var best: [Hit] { hits.sorted { $0.precedes($1) } }
 }
 
 /// Unchecked: each chunk writes only its own 64-aligned range of names.

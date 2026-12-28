@@ -6,6 +6,28 @@ import Testing
 extension LauncherSuite {
     @Suite("Fuzzy Search")
     struct FuzzTests {
+        @Test func byteMatchingPreservesCharacterTiersOffsetsAndRunBonuses() {
+            let queries = ["", "r", "rpt", "port", "foo", "a-b", "12", "x y", "q'z", "café", "東京", "👩‍💻"]
+            let names = [
+                "", "RPT", "Report", "REPORT.pdf", "rePort-rpt", "r_p_t", "rpt-report", "export",
+                "Foo-Bar", "one foo", "fo o", "A-B", "a1b2", "x y", "q'z", "Café", "cafe\u{301}",
+                "東京駅", "👩‍💻 notes", "line\r\nreport", "r\tp\nt", "rpt\u{200D}z", "नमस्ते"
+            ]
+            for term in queries {
+                let q = FuzzyMatch.Query(term)
+                for name in names {
+                    let c = FuzzyMatch.Candidate(name)
+                    let fast = FuzzyMatch.match(q, candidate: c)
+                    let original = FuzzyMatch.matchCharacters(q, candidate: c)
+                    #expect(fast?.tier == original?.tier)
+                    #expect(fast?.offset == original?.offset)
+                    #expect(fast?.spread == original?.spread)
+                    #expect(fast?.score == original?.score)
+                }
+            }
+        }
+
+
         @Test(arguments: [
             ("s", "Safari", 4), ("s", "Clipboard History", 2), ("sa", "Safari", 6), ("sa", "Slack", 5),
             ("vsc", "Visual Studio Code", 8), ("gc", "Google Chrome", 6), ("ss", "System Settings", 6),

@@ -1237,17 +1237,23 @@ public actor ContentIndexStore {
         }.joined(separator: " AND ")
     }
 
-    private static func normalize(_ vector: [Float]) -> [Float]? {
+    static func normalize(_ vector: [Float]) -> [Float]? {
         guard !vector.isEmpty else { return nil }
-        var sumSquares = 0.0
-        for value in vector {
-            guard value.isFinite else { return nil }
-            let d = Double(value)
-            sumSquares += d * d
+        let length = vDSP_Length(vector.count)
+        return withUnsafeTemporaryAllocation(of: Double.self, capacity: vector.count) { scratch in
+            let values = scratch.baseAddress!
+            vDSP_vspdp(vector, 1, values, 1, length)
+            var sum = 0.0
+            vDSP_svesqD(values, 1, &sum, length)
+            // Every non-finite input produces a non-finite sum of squares.
+            guard sum.isFinite, sum > 0 else { return nil }
+            var norm = sum.squareRoot()
+            vDSP_vsdivD(values, 1, &norm, values, 1, length)
+            return [Float](unsafeUninitializedCapacity: vector.count) { result, count in
+                vDSP_vdpsp(values, 1, result.baseAddress!, 1, length)
+                count = vector.count
+            }
         }
-        let norm = sumSquares.squareRoot()
-        guard norm > 0, norm.isFinite else { return nil }
-        return vector.map { Float(Double($0) / norm) }
     }
 
     private static func encodeFloat32(_ vector: [Float]) -> Data {

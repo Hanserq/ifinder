@@ -1,5 +1,15 @@
 import Foundation
 
+/// Search terms and API headers must never follow redirects to another destination.
+private final class SearchRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Native zero-idle live web search & autocomplete service:
 /// `g ` (Google), `yt ` (YouTube), `gh ` (GitHub), `wiki ` (Wikipedia),
 /// `r ` (Reddit), `amz ` / `amazon ` (Amazon).
@@ -132,9 +142,75 @@ final class WebSuggestService {
         let term: String
     }
 
+    static let videoKeys = KeychainSecretStore.extensionSecrets.scoped(to: "youtube-search")
+    static let videoAccount = "youtube-api"
+    static let videoToggle = "builtins.youtube.videos"
+
+    static func allowed(_ engine: Engine, defaults: UserDefaults = .standard) -> Bool {
+        engine.supportsLiveSuggest && defaults.bool(forKey: "builtins.web." + engine.rawValue)
+    }
+
+    nonisolated static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        return URLSession(configuration: configuration, delegate: SearchRedirectPolicy(), delegateQueue: nil)
+    }()
+
+    struct Video: Sendable, Decodable {
+        struct Identifier: Sendable, Decodable { let videoId: String }
+        struct Details: Sendable, Decodable { let title: String; let channelTitle: String }
+        let id: Identifier
+        let snippet: Details
+    }
+
+    nonisolated static func decodeVideos(_ data: Data) -> [Video] {
+        struct Response: Decodable { let items: [Video] }
+        guard let response = try? JSONDecoder().decode(Response.self, from: data) else { return [] }
+        var seen: Set<String> = []
+        return Array(response.items.filter {
+            let id = $0.id.videoId
+            return id.utf8.count == 11 && id.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+            } && seen.insert(id).inserted
+        }.prefix(5))
+    }
+
+    typealias Transport = @MainActor (URLRequest) async throws -> (Data, Int)
+    private let defaults: UserDefaults
+    private let transport: Transport
+    private let readVideoKey: @MainActor () throws -> String?
+    private let debounce: Duration?
+    private(set) var issue: String?
+    private var videoMode = false
+
+    init(
+        defaults: UserDefaults = .standard, debounce: Duration? = nil,
+        readVideoKey: @escaping @MainActor () throws -> String? = {
+            try WebSuggestService.videoKeys.secret(for: WebSuggestService.videoAccount)
+        },
+        transport: @escaping Transport = { request in
+            let (data, response) = try await WebSuggestService.session.data(for: request)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+    ) {
+        self.defaults = defaults
+        self.debounce = debounce
+        self.readVideoKey = readVideoKey
+        self.transport = transport
+    }
+
+    private func enabled(_ engine: Engine) -> Bool { Self.allowed(engine, defaults: defaults) }
+    private func usesVideos(_ engine: Engine) -> Bool {
+        engine == .youtube && defaults.bool(forKey: Self.videoToggle)
+    }
+
+    private(set) var videos: [Video] = []
     private(set) var suggestions: [String] = []
     private var activeParsed: ParsedQuery?
-    @ObservationIgnored private var fetchTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var fetchTask: Task<Void, Never>?
 
     private static let prefixes: [(prefix: String, engine: Engine)] = [
         ("amazon ", .amazon),
@@ -156,35 +232,73 @@ final class WebSuggestService {
     }
 
     func update(query: String, enabled: Bool) {
-        guard enabled, let parsed = Self.parse(query), parsed.engine.supportsLiveSuggest else {
+        guard enabled, let parsed = Self.parse(query), self.enabled(parsed.engine) else {
             reset()
             return
         }
         let term = parsed.term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else {
-            fetchTask?.cancel()
-            fetchTask = nil
-            activeParsed = parsed
-            suggestions = []
-            return
-        }
+        guard !term.isEmpty else { reset(); return }
         let normalized = ParsedQuery(engine: parsed.engine, term: term)
-        guard normalized != activeParsed else { return }
+        let useVideos = usesVideos(parsed.engine)
+        guard normalized != activeParsed || useVideos != videoMode else { return }
+        reset()
+        videoMode = useVideos
         activeParsed = normalized
-        fetchTask?.cancel()
+        let delay = debounce ?? .milliseconds(useVideos ? 600 : 180)
         fetchTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, let url = normalized.engine.suggestURL(for: term) else { return }
-            let fetched = await Self.fetchSuggestions(from: url, excluding: term)
-            guard !Task.isCancelled, let self, self.activeParsed == normalized else { return }
-            self.suggestions = fetched
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.isCurrent(normalized, videos: useVideos) else { return }
+            do {
+                let request: URLRequest
+                if useVideos {
+                    guard let key = try? self.readVideoKey(), !key.isEmpty else {
+                        self.issue = "Set a YouTube API key in Extensions"
+                        return
+                    }
+                    guard let videoRequest = Self.videoRequest(term: term, key: key) else { return }
+                    request = videoRequest
+                } else {
+                    guard let url = normalized.engine.suggestURL(for: term) else { return }
+                    request = URLRequest(url: url, timeoutInterval: 4)
+                }
+                let (data, status) = try await self.transport(request)
+                guard self.isCurrent(normalized, videos: useVideos) else { return }
+                guard status == 200 else {
+                    if status == 429 || (useVideos && status == 403 && data.range(of: Data("quotaExceeded".utf8)) != nil) {
+                        self.issue = "Search quota reached"
+                    } else if useVideos && [400, 401, 403].contains(status) {
+                        self.issue = "Check YouTube API access"
+                    } else {
+                        self.issue = "Live search unavailable"
+                    }
+                    return
+                }
+                guard data.count <= 1_048_576 else {
+                    self.issue = "Live search unavailable"
+                    return
+                }
+                if useVideos {
+                    self.videos = Self.decodeVideos(data)
+                } else {
+                    self.suggestions = Self.decodeSuggestions(data, excluding: term)
+                }
+            } catch {
+                guard self.isCurrent(normalized, videos: useVideos) else { return }
+                self.issue = "Live search unavailable"
+            }
         }
+    }
+
+    private func isCurrent(_ query: ParsedQuery, videos: Bool) -> Bool {
+        !Task.isCancelled && activeParsed == query && enabled(query.engine) && usesVideos(query.engine) == videos
     }
 
     func reset() {
         fetchTask?.cancel()
         fetchTask = nil
         activeParsed = nil
+        issue = nil
+        if !videos.isEmpty { videos = [] }
         if !suggestions.isEmpty { suggestions = [] }
     }
 
@@ -199,13 +313,16 @@ final class WebSuggestService {
                     url: parsed.engine.homeURL,
                     bundleID: nil,
                     kind: .command,
-                    subtitle: parsed.engine.supportsLiveSuggest
+                    subtitle: enabled(parsed.engine)
                         ? "Type to see live suggestions"
                         : "Open \(parsed.engine.displayName) search",
                     iconOverride: parsed.engine.icon)
             ]
         }
 
+        let current = enabled(parsed.engine) && activeParsed == ParsedQuery(engine: parsed.engine, term: term)
+            && videoMode == usesVideos(parsed.engine)
+        let detail = current ? issue : nil
         var rows: [AppEntry] = []
         if let directURL = parsed.engine.searchURL(for: term) {
             rows.append(
@@ -215,11 +332,22 @@ final class WebSuggestService {
                     url: directURL,
                     bundleID: nil,
                     kind: .command,
-                    subtitle: "Search \(parsed.engine.displayName)",
+                    subtitle: detail.map { "\($0) · Return for browser search" } ?? "Search \(parsed.engine.displayName)",
                     iconOverride: parsed.engine.icon))
         }
-        let matchingSuggestions = activeParsed?.engine == parsed.engine ? suggestions : []
-        for item in matchingSuggestions {
+        guard current else { return rows }
+        if videoMode {
+            for video in videos {
+                let id = video.id.videoId
+                guard let url = URL(string: "https://www.youtube.com/watch?v=\(id)") else { continue }
+                rows.append(AppEntry(
+                    id: "\(Self.entryIDPrefix)youtube:video:\(id)", name: video.snippet.title,
+                    url: url, bundleID: nil, kind: .command,
+                    subtitle: video.snippet.channelTitle, iconOverride: parsed.engine.icon))
+            }
+            return rows
+        }
+        for item in suggestions {
             guard let itemURL = parsed.engine.searchURL(for: item) else { continue }
             rows.append(
                 AppEntry(
@@ -234,15 +362,20 @@ final class WebSuggestService {
         return rows
     }
 
-    private nonisolated static func fetchSuggestions(
-        from url: URL, excluding query: String
-    ) async -> [String] {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 4
-        request.setValue("iFinder/0.2", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-            (response as? HTTPURLResponse)?.statusCode == 200,
-            let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
+    private nonisolated static func videoRequest(term: String, key: String) -> URLRequest? {
+        var components = URLComponents(string: "https://www.googleapis.com/youtube/v3/search")
+        components?.queryItems = [
+            .init(name: "part", value: "snippet"), .init(name: "type", value: "video"),
+            .init(name: "maxResults", value: "5"), .init(name: "q", value: term)
+        ]
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue(key, forHTTPHeaderField: "X-Goog-Api-Key")
+        return request
+    }
+
+    private nonisolated static func decodeSuggestions(_ data: Data, excluding query: String) -> [String] {
+        guard let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
             array.count >= 2,
             let rawItems = array[1] as? [String]
         else { return [] }

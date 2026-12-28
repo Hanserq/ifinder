@@ -15,14 +15,15 @@ struct CloudSyncCategoryRow: View {
                     Text("\(counts.local) on this Mac · \(counts.cloud) in iCloud")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                     if isSettled, counts.local != counts.cloud, !isWaiting {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Theme.Colors.warning)
                             .help("Some items haven't synced yet.")
                     }
                 }
                 if isIncluded && isWaiting {
-                    Text("Waiting on this Mac").font(.caption).foregroundStyle(.orange)
+                    Text("Waiting on this Mac").font(.caption).foregroundStyle(Theme.Colors.warning)
                 }
                 if let detail = category.detail {
                     Image(systemName: "info.circle")

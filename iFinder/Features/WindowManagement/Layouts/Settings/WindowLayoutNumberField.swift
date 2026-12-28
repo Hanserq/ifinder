@@ -86,11 +86,32 @@ struct WindowLayoutNumberField<Value: Comparable & LosslessStringConvertible>: V
 extension View {
     /// The inspector's one control surface, so a field, a dropdown and the add button match.
     func layoutFieldChrome(isFocused: Bool = false) -> some View {
+        modifier(LayoutFieldChromeModifier(isFocused: isFocused))
+    }
+}
+
+private struct LayoutFieldChromeModifier: ViewModifier {
+    let isFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
+
+    func body(content: Content) -> some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.barControl, style: .continuous)
-        return padding(.horizontal, Theme.Spacing.md)
+        content
+            .padding(.horizontal, Theme.Spacing.md)
             .frame(height: Theme.Size.layoutControlHeight)
-            .background(shape.fill(Theme.Colors.cardFill))
-            .overlay(shape.stroke(isFocused ? Color.accentColor : Theme.Colors.cardStroke))
+            .background(style.controlFill, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isFocused ? Color.accentColor : style.hairlineColor,
+                    lineWidth: isFocused ? 1 : style.hairlineWidth))
             .contentShape(shape)
     }
 }

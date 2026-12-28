@@ -92,6 +92,22 @@ extension LauncherSuite {
             await launcher.ranking.flush()
         }
 
+        @Test func suggestionsSwitchInvalidatesEmptyResultsWithoutClearingVisits() async throws {
+            let apps = try await Installations()
+            let launcher = apps.launcher
+            launcher.ranking.visit(itemKey: apps.bundleID, query: nil)
+            let before = launcher.results("")
+            let typed = launcher.results("android").entries.map(\.id)
+            #expect(before.suggestionCount > 0)
+            #expect(!typed.isEmpty)
+            launcher.settings.launcherShowsSuggestions = false
+            #expect(launcher.results("").suggestionCount == 0)
+            #expect(launcher.results("android").entries.map(\.id) == typed)
+            launcher.settings.launcherShowsSuggestions = true
+            #expect(launcher.results("").suggestionCount == before.suggestionCount)
+            await launcher.ranking.flush()
+        }
+
         @Test func aliasesAndVisibilityApplyToEveryCopyOfAnApp() async throws {
             let apps = try await Installations()
             let launcher = apps.launcher
@@ -295,12 +311,14 @@ extension LauncherSuite {
             let visibility: VisibilityStore
             let favorites: FavoritesStore
             let index: AppIndex
+            let settings: AppSettings
 
             init(systemLanguages: [String]? = nil) throws {
                 scratch = try ScratchDirectory("app-installations")
                 preferences = try ScratchDefaults("app-installations")
                 root = scratch.url.resolvingSymlinksInPath()
                 let defaults = preferences.defaults
+                settings = AppSettings(defaults: defaults, domain: preferences.name)
                 ranking = LauncherRankingStore(fileURL: root.appending(path: "ranking.json"))
                 aliases = AliasStore(defaults: defaults)
                 visibility = VisibilityStore(defaults: defaults)
@@ -314,7 +332,6 @@ extension LauncherSuite {
             }
 
             func scan(scopes: [URL]) async {
-                let settings = AppSettings(defaults: preferences.defaults, domain: preferences.name)
                 settings.searchScopes = scopes.map(\.path)
                 settings.launcherShowsSuggestions = true
                 settings.rootSearchSensitivity = .default

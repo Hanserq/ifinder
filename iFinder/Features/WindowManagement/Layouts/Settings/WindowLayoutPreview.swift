@@ -81,8 +81,13 @@ struct WindowLayoutPreviewCanvas: View {
     }
 
     private var plate: some View {
-        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        return shape
             .fill(Theme.Colors.layoutPreviewGround)
+            .overlay(
+                shape.strokeBorder(
+                    LauncherGlassStyle.innerHairline(isDark: true),
+                    lineWidth: Theme.Size.settingsHairline))
     }
 
     private struct Placed {
@@ -123,7 +128,10 @@ struct WindowLayoutPreviewCanvas: View {
                 isSelected
                     ? Theme.Colors.layoutPreviewWindowSelected : Theme.Colors.layoutPreviewWindow
             )
-            .overlay(shape.stroke(isSelected ? Color.accentColor : Theme.Colors.border))
+            .overlay(
+                shape.strokeBorder(
+                    isSelected ? Color.accentColor : LauncherGlassStyle.innerHairline(isDark: true),
+                    lineWidth: isSelected ? 1 : Theme.Size.settingsHairline))
             .overlay(icon(for: placed.entry.bundleID))
             .frame(width: max(1, rect.width), height: max(1, rect.height))
             .position(x: rect.midX, y: rect.midY)

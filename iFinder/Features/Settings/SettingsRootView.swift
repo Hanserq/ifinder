@@ -22,8 +22,10 @@ struct SettingsRootView: View {
                 ControlGroup {
                     Button("Back", systemImage: "chevron.backward") { navigation.goBack() }
                         .disabled(!navigation.canGoBack)
+                        .help("Back")
                     Button("Forward", systemImage: "chevron.forward") { navigation.goForward() }
                         .disabled(!navigation.canGoForward)
+                        .help("Forward")
                 }
                 .controlGroupStyle(.navigation)
             }

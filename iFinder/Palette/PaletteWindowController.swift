@@ -174,8 +174,7 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         quickLook.close()
         core.palette.noteVisible(false)
         core.privateVault.lockFromLauncher()
-        core.palette.vaultFolderID = nil
-        core.palette.vaultFolderSubpath = ""
+        core.palette.resetVaultNavigation()
         core.extensionCoordinator.shown?.screen.paletteDidHide()
         core.clipboardStore.setTextSearchActive(false)
         // Drop the anchor, so the next summon re-resolves for the screen in use then.
@@ -584,9 +583,11 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
             let size = CGSize(width: metrics.size.panelWidth, height: presentation.height(in: metrics))
             frame = PalettePlacement.frame(at: anchor, size: size, outset: renderingOutset)
         }
+        let frameChanged = panel.frame != frame
         isPositioningProgrammatically = true
         defer { isPositioningProgrammatically = false }
         panel.setFrame(frame, display: true)
+        if frameChanged { panel.invalidateShadow() }
     }
 
     /// The display to anchor to; never `NSScreen.main`, which follows the focused window.

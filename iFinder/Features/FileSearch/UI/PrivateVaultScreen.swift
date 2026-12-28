@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Launcher screen entered via `pv ` (Touch ID unlock, normal Private Vault only;
-/// typing `PVH` inside reveals the Hidden Vault folder row/box; auto-locks when closed).
+/// Both launcher routes share authentication, keyboard navigation and the same vault catalog.
 struct PrivateVaultScreen: PaletteScreen {
     let vault: PrivateVaultService
     let core: AppCore
@@ -11,6 +10,7 @@ struct PrivateVaultScreen: PaletteScreen {
     struct Row: Identifiable {
         enum Kind {
             case hiddenVaultPortal
+            case batchFolder(String)
             case vaultItem(PrivateVaultService.Item)
             case subfolder(parentItemID: String, fullSubpath: String, name: String)
             case folderFile(parentItemID: String, entry: PrivateVaultService.DirectoryEntry)
@@ -36,7 +36,7 @@ struct PrivateVaultScreen: PaletteScreen {
         }
         var list: [Row] = []
         let trimmed = vm.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if vault.status.hiddenVaultRevealed && !vault.status.viewingHiddenVault {
+        if vm.vaultBatchFolder == nil && vault.status.hiddenVaultRevealed && !vault.status.viewingHiddenVault {
             list.append(
                 Row(
                     id: "portal:hidden-vault",
@@ -46,8 +46,14 @@ struct PrivateVaultScreen: PaletteScreen {
                     tint: .indigo,
                     kind: .hiddenVaultPortal))
         }
-        let items = vault.filteredItems(query: trimmed)
-        for item in items {
+        let listing = VaultListing(status: vault.status, batchFolder: vm.vaultBatchFolder, query: trimmed)
+        for folder in listing.batches {
+            list.append(
+                Row(
+                    id: folder.id, title: folder.name, subtitle: folder.detail,
+                    symbol: "folder.fill", tint: .blue, kind: .batchFolder(folder.name)))
+        }
+        for item in listing.items {
             let size = item.byteSize.formatted(.byteCount(style: .file))
             let subtitle: String
             if item.isDirectory {
@@ -73,6 +79,7 @@ struct PrivateVaultScreen: PaletteScreen {
         }
         switch row.kind {
         case .hiddenVaultPortal: return String(localized: "Open Hidden Vault")
+        case .batchFolder: return String(localized: "Open Folder")
         case .vaultItem(let item):
             return item.isDirectory ? String(localized: "Open Folder") : String(localized: "Open in iFinder")
         case .subfolder: return String(localized: "Open Folder")
@@ -99,7 +106,17 @@ struct PrivateVaultScreen: PaletteScreen {
                 activate(at: selection)
             },
             PopoverMenuItem(title: "Restore to Original Location", systemImage: "arrow.uturn.backward") {
-                _ = vault.restore(id: item.id)
+                Task {
+                    guard await core.confirm(
+                        title: "Restore “\(item.originalName)”?",
+                        message: "The item will leave the vault and become visible in its original folder.",
+                        symbol: "arrow.uturn.backward", confirmTitle: "Restore",
+                        tone: .neutral, confirmRole: .standard)
+                    else { return }
+                    if await vault.restoreAsync(id: item.id) {
+                        core.showMessage("Restored to the original folder")
+                    }
+                }
             }
         ]
         if vault.status.hiddenVaultRevealed && !vault.status.viewingHiddenVault {
@@ -117,7 +134,14 @@ struct PrivateVaultScreen: PaletteScreen {
             PopoverMenuItem(
                 title: "Delete Permanently", systemImage: "trash", isDestructive: true
             ) {
-                _ = vault.delete(id: item.id)
+                Task {
+                    guard await core.confirm(
+                        title: "Permanently delete “\(item.originalName)”?",
+                        message: "This removes the vault copy and cannot be undone.",
+                        symbol: "trash", confirmTitle: "Delete Permanently")
+                    else { return }
+                    _ = vault.delete(id: item.id)
+                }
             })
         return PopoverMenuContent(header: item.originalName, items: items)
     }
@@ -125,7 +149,12 @@ struct PrivateVaultScreen: PaletteScreen {
     func activate(at selection: Int) {
         guard let row = row(at: selection) else { return }
         switch row.kind {
+        case .batchFolder(let name):
+            vm.vaultBatchFolder = name
+            vm.query = ""
+            vm.selection = 0
         case .hiddenVaultPortal:
+            vm.vaultBatchFolder = nil
             vault.enterHiddenVault()
             vm.vaultFolderID = nil
             vm.vaultFolderSubpath = ""
@@ -176,9 +205,26 @@ struct PrivateVaultScreen: PaletteScreen {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
-                if !vault.isAuthenticating {
-                    Button("Unlock with Touch ID") {
-                        Task { _ = await vault.unlock(fromLauncher: true) }
+                if vault.status.needsRecoveryCode {
+                    Button("Enter Recovery Code in Settings") {
+                        core.settingsCoordinator.showSettings(tab: .privateVault)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if !vault.isAuthenticating {
+                    Button("Unlock") {
+                        Task {
+                            guard await vault.unlock(fromLauncher: true) else { return }
+                            guard vm.isVisible, vm.mode == .privateVault else {
+                                vault.lockFromLauncher()
+                                return
+                            }
+                            if vm.vaultRequestedHidden {
+                                vault.revealHiddenVault()
+                                vault.enterHiddenVault()
+                            } else {
+                                vault.hideHiddenVault()
+                            }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -187,7 +233,18 @@ struct PrivateVaultScreen: PaletteScreen {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 0) {
-                if vault.status.viewingHiddenVault || activeFolder != nil {
+                if let code = vault.status.pendingRecoveryCode {
+                    VaultRecoveryBanner(code: code) { vault.dismissPendingRecoveryCode() }
+                }
+                if let error = vault.status.lastError {
+                    Text(verbatim: error)
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .padding(8)
+                }
+                if activeFolder != nil || vm.vaultBatchFolder != nil
+                    || (vault.status.viewingHiddenVault && !vm.vaultRequestedHidden)
+                {
                     HStack(spacing: 6) {
                         Button {
                             stepBack()
@@ -214,9 +271,9 @@ struct PrivateVaultScreen: PaletteScreen {
                             .foregroundStyle(.secondary)
                         Text(
                             verbatim: vm.query.isEmpty
-                                ? (vault.status.viewingHiddenVault
-                                    ? "Hidden Vault is empty"
-                                    : "Private Vault is empty")
+                                ? (vm.vaultBatchFolder != nil || activeFolder != nil
+                                    ? "Empty folder"
+                                    : (vault.status.viewingHiddenVault ? "Hidden Vault is empty" : "Private Vault is empty"))
                                 : "No matching vault items"
                         )
                         .font(.subheadline)
@@ -281,14 +338,18 @@ struct PrivateVaultScreen: PaletteScreen {
             vm.vaultFolderSubpath = parts.joined(separator: "/")
         } else if vm.vaultFolderID != nil {
             vm.vaultFolderID = nil
+        } else if vm.vaultBatchFolder != nil {
+            vm.vaultBatchFolder = nil
         } else if vault.status.viewingHiddenVault {
             vault.exitHiddenVault()
         }
+        vm.query = ""
         vm.selection = 0
     }
 
     private var breadcrumbLabel: String {
         var parts = [vault.status.viewingHiddenVault ? "Hidden Vault" : "Private Vault"]
+        if let name = vm.vaultBatchFolder { parts.append(name) }
         if let folder = activeFolder {
             parts.append(folder.originalName)
             if !vm.vaultFolderSubpath.isEmpty {
@@ -299,40 +360,19 @@ struct PrivateVaultScreen: PaletteScreen {
     }
 
     private func folderRows(for folder: PrivateVaultService.Item) -> [Row] {
-        let prefix = vm.vaultFolderSubpath.isEmpty ? "" : (vm.vaultFolderSubpath + "/")
-        let needle = vm.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var seenDirs = Set<String>()
-        var result: [Row] = []
-        for entry in folder.entries {
-            guard entry.relativePath.hasPrefix(prefix) else { continue }
-            let remainder = String(entry.relativePath.dropFirst(prefix.count))
-            if let slash = remainder.firstIndex(of: "/") {
-                let dirName = String(remainder[..<slash])
-                if !needle.isEmpty && !dirName.lowercased().contains(needle) { continue }
-                if seenDirs.insert(dirName).inserted {
-                    let full = prefix + dirName
-                    result.append(
-                        Row(
-                            id: "dir:\(full)",
-                            title: dirName,
-                            subtitle: "Folder",
-                            symbol: "folder.fill",
-                            tint: .blue,
-                            kind: .subfolder(parentItemID: folder.id, fullSubpath: full, name: dirName)))
-                }
-            } else {
-                if !needle.isEmpty && !remainder.lowercased().contains(needle) { continue }
-                result.append(
-                    Row(
-                        id: "entry:\(entry.id)",
-                        title: remainder,
-                        subtitle: entry.byteSize.formatted(.byteCount(style: .file)),
-                        symbol: symbol(for: remainder),
-                        tint: tint(for: remainder),
-                        kind: .folderFile(parentItemID: folder.id, entry: entry)))
+        VaultListing.children(of: folder, at: vm.vaultFolderSubpath, query: vm.query).map { child in
+            switch child.kind {
+            case .subfolder(let path):
+                return Row(
+                    id: child.id, title: child.name, subtitle: "Folder", symbol: "folder.fill", tint: .blue,
+                    kind: .subfolder(parentItemID: folder.id, fullSubpath: path, name: child.name))
+            case .file(let entry):
+                return Row(
+                    id: child.id, title: child.name, subtitle: child.byteSize.formatted(.byteCount(style: .file)),
+                    symbol: symbol(for: child.name), tint: tint(for: child.name),
+                    kind: .folderFile(parentItemID: folder.id, entry: entry))
             }
         }
-        return result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
     private func symbol(for name: String) -> String {

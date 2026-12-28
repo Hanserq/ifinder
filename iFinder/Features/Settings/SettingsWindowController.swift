@@ -35,13 +35,16 @@ final class SettingsWindowController {
         self.navigation = navigation
         self.editorPresenter = editorPresenter
         let hosting = NSHostingController(
-            rootView: SettingsRootView().settingsEnvironment(
-                core: core, navigation: navigation, editorPresenter: editorPresenter))
+            rootView: SettingsRootView()
+                .motionScope()
+                .settingsEnvironment(
+                    core: core, navigation: navigation, editorPresenter: editorPresenter))
         // Keep the window's size authoritative: an unconstrained fill would drive the frame.
         hosting.sizingOptions = []
         // The back/forward chevrons, the pane title and the sidebar's search field all ride on it.
         hosting.sceneBridgingOptions = [.toolbars, .title]
         window.show(chrome: SettingsWindowChrome()) { hosting }
+        hosting.view.window?.invalidateShadow()
         editorPresenter.attach(to: hosting.view.window)
     }
 

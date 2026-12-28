@@ -28,21 +28,54 @@ private enum PrivateVaultThumbnailCache {
     }
 }
 
+private enum VaultConfirmation: Identifiable {
+    case move(VaultImportRequest)
+    case restore(PrivateVaultService.Item)
+    case delete(PrivateVaultService.Item)
+
+    var id: String {
+        switch self {
+        case .move(let request): "move:\(request.id)"
+        case .restore(let item): "restore:\(item.id)"
+        case .delete(let item): "delete:\(item.id)"
+        }
+    }
+}
+
 struct PrivateVaultSettingsView: View {
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     @AppStorage("privateVaultViewMode") private var viewModeRaw = "grid"
     @AppStorage("privateVaultBlurPreviews") private var blurPreviews = false
 
     @State private var searchQuery = ""
     @State private var recoveryInput = ""
     @State private var openFolderID: String?
+    @State private var openBatch: String?
+    @State private var pendingBatch: String?
+    @State private var confirmation: VaultConfirmation?
     @State private var folderSubpath = ""
     @State private var showingScanner = false
     @State private var selectedItemID: String?
     @State private var gridColumns = 4
     @State private var keyMonitor: Any?
 
+    private var surfaceStyle: SettingsSurfaceStyle {
+        SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
+    }
+
     private var vault: PrivateVaultService.Status { mainApp.status.privateVault }
+    private var listing: VaultListing {
+        VaultListing(status: vault, batchFolder: openBatch, query: searchQuery)
+    }
+    private var moving: Bool { mainApp.status.vaultImport?.isRunning == true }
     private var isGrid: Bool { viewModeRaw != "list" }
     private var activeFolder: PrivateVaultService.Item? {
         guard let openFolderID else { return nil }
@@ -58,11 +91,16 @@ struct PrivateVaultSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert(item: $confirmation, content: confirmationAlert)
         .onChange(of: vault.isUnlocked) { _, unlocked in
             if !unlocked {
                 removeKeyMonitor()
                 PrivateVaultThumbnailCache.purge()
                 openFolderID = nil
+                openBatch = nil
+                pendingBatch = nil
+                confirmation = nil
+                recoveryInput = ""
                 folderSubpath = ""
                 searchQuery = ""
                 showingScanner = false
@@ -73,6 +111,9 @@ struct PrivateVaultSettingsView: View {
             }
         }
         .onChange(of: vault.viewingHiddenVault) { _, _ in
+            PrivateVaultThumbnailCache.purge()
+            openBatch = pendingBatch
+            pendingBatch = nil
             openFolderID = nil
             folderSubpath = ""
             searchQuery = ""
@@ -86,14 +127,26 @@ struct PrivateVaultSettingsView: View {
                 installKeyMonitorIfNeeded()
             }
         }
+        .onChange(of: openBatch) { _, _ in ensureValidSelection() }
         .onChange(of: openFolderID) { _, _ in ensureValidSelection() }
         .onChange(of: folderSubpath) { _, _ in ensureValidSelection() }
         .onChange(of: vault.hiddenVaultRevealed) { _, _ in ensureValidSelection() }
-        .onChange(of: vault.items) { _, _ in ensureValidSelection() }
+        .onChange(of: vault.items) { _, _ in
+            if openFolderID != nil && activeFolder == nil {
+                openFolderID = nil
+                folderSubpath = ""
+            }
+            if let openBatch, !vault.items.contains(where: { $0.batchFolder == openBatch }) {
+                self.openBatch = nil
+            }
+            ensureValidSelection()
+        }
         .onChange(of: searchQuery) { _, newValue in
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.caseInsensitiveCompare("PVH") == .orderedSame {
-                mainApp.send(.revealHiddenVault)
+            if let route = VaultShortcut.parse(newValue) {
+                mainApp.send(route.hidden ? .enterHiddenVault : .exitHiddenVault)
+                openBatch = nil
+                openFolderID = nil
+                folderSubpath = ""
                 searchQuery = ""
                 NSApp.keyWindow?.makeFirstResponder(nil)
             } else {
@@ -109,29 +162,59 @@ struct PrivateVaultSettingsView: View {
         .onDisappear {
             removeKeyMonitor()
             PrivateVaultThumbnailCache.purge()
+            recoveryInput = ""
+            confirmation = nil
         }
     }
 
     private var lockedView: some View {
-        Form {
-            Section {
+        let style = surfaceStyle
+        return ScrollView {
+            VStack(spacing: Theme.Spacing.lg) {
+                Spacer(minLength: 28)
                 VStack(spacing: Theme.Spacing.md) {
-                    Image(systemName: "lock.square.stack.fill")
-                        .font(.system(size: 42))
-                        .foregroundStyle(.secondary)
-                    Text(verbatim: "Private Vault is Locked")
-                        .font(.headline)
-                    Text(verbatim: lockedSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .monospacedDigit()
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(style.controlFill)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(style.cardRimGradient, lineWidth: style.cardStrokeWidth)
+                        Image(systemName: "lock.square.stack.fill")
+                            .font(.system(size: 30, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 60, height: 60)
+                    .accessibilityHidden(true)
+
+                    VStack(spacing: Theme.Spacing.xs) {
+                        Text(verbatim: "Private Vault is Locked")
+                            .font(.title3.weight(.semibold))
+                        Text(verbatim: lockedSubtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .monospacedDigit()
+                            .frame(maxWidth: 340)
+                    }
+
                     if vault.needsRecoveryCode {
-                        VStack(spacing: 8) {
-                            TextField("Enter recovery code", text: $recoveryInput)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 360)
-                                .font(.system(.caption, design: .monospaced))
+                        VStack(spacing: Theme.Spacing.sm) {
+                            SecureField("Enter recovery code", text: $recoveryInput)
+                                .textFieldStyle(.plain)
+                                .font(.system(.callout, design: .monospaced))
+                                .padding(.horizontal, Theme.Spacing.md)
+                                .frame(maxWidth: 340, minHeight: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(style.controlFill))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
+                                .accessibilityLabel("Recovery code")
+                                .onSubmit {
+                                    guard !recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                                    mainApp.send(.unlockVaultWithRecovery(recoveryInput))
+                                    recoveryInput = ""
+                                }
                             Button("Unlock with Recovery Code") {
                                 mainApp.send(.unlockVaultWithRecovery(recoveryInput))
                                 recoveryInput = ""
@@ -139,6 +222,7 @@ struct PrivateVaultSettingsView: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
+                        .padding(.top, Theme.Spacing.xs)
                     } else {
                         Button {
                             mainApp.send(.unlockVault)
@@ -146,42 +230,66 @@ struct PrivateVaultSettingsView: View {
                             Label("Unlock with Touch ID", systemImage: "touchid")
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .padding(.top, Theme.Spacing.xs)
                     }
+
                     if let error = vault.lastError {
-                        Text(verbatim: error)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        HStack(spacing: Theme.Spacing.xs) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(verbatim: error)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, Theme.Spacing.sm)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.orange.opacity(style.isDark ? 0.12 : 0.08)))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.orange.opacity(style.highContrast ? 0.65 : 0.28), lineWidth: style.hairlineWidth))
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-            } footer: {
+                .padding(.horizontal, 32)
+                .padding(.vertical, 32)
+                .frame(maxWidth: 460)
+                .settingsCardSurface(cornerRadius: Theme.Radius.settingsCard)
+
                 Text(
-                    verbatim: "Files and names are encrypted with AES-256-GCM inside iFinder without file extensions, so they stay unreadable in Finder and Terminal. Restore returns any item to its original location."
+                    verbatim: "Moving an item removes it from its original folder. Restore returns it to that folder. The encrypted data remains on disk. Existing backups and other copies stay separate."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 440)
+                Spacer(minLength: 28)
             }
+            .frame(maxWidth: .infinity, minHeight: 380)
+            .padding(.horizontal, 24)
         }
-        .formStyle(.grouped)
+        .background(SettingsDetailBackdrop())
     }
 
     private var lockedSubtitle: String {
         if !vault.isEncryptedStorage && vault.itemCount > 0 {
             return "\(vault.itemCount.formatted()) existing item\(vault.itemCount == 1 ? "" : "s") will be encrypted safely after you unlock."
         }
-        return "Encrypted local storage inside iFinder · excluded from Finder, Spotlight, and all search indexes."
+        return "Unlock to access your encrypted files and folders."
     }
 
     private var unlockedView: some View {
-        VStack(spacing: 0) {
+        let style = surfaceStyle
+        return VStack(spacing: 0) {
             toolbar
-            Divider()
+            SettingsHairline()
             if let recoveryCode = vault.pendingRecoveryCode {
-                recoveryBanner(recoveryCode)
+                VaultRecoveryBanner(code: recoveryCode) { mainApp.send(.dismissVaultRecoveryCode) }
             }
             if let progress = vault.migrationProgress {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.sm) {
                     ProgressView().controlSize(.small)
                     Text(verbatim: progress)
                         .font(.caption)
@@ -190,10 +298,11 @@ struct PrivateVaultSettingsView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(.blue.opacity(0.08))
+                .background(Color.accentColor.opacity(style.isDark ? 0.10 : 0.07))
+                .overlay(alignment: .bottom) { SettingsHairline() }
             }
             if let error = vault.lastError {
-                HStack(spacing: Theme.Spacing.xs) {
+                HStack(spacing: Theme.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     Text(verbatim: error)
@@ -203,53 +312,142 @@ struct PrivateVaultSettingsView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(.orange.opacity(0.08))
+                .background(Color.orange.opacity(style.isDark ? 0.11 : 0.08))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(Color.orange.opacity(style.highContrast ? 0.65 : 0.25))
+                        .frame(height: style.hairlineWidth)
+                }
             }
-            if vault.viewingHiddenVault || activeFolder != nil {
+            if let progress = mainApp.status.vaultImport {
+                importProgress(progress)
+            }
+            if vault.viewingHiddenVault || activeFolder != nil || openBatch != nil {
                 if !showingScanner {
                     breadcrumbBar
-                    Divider()
+                    SettingsHairline()
                 }
             }
             if showingScanner {
-                VaultSmartScannerView()
+                VaultSmartScannerView { confirmation = .move($0) }
             } else if let folder = activeFolder {
-                folderContent(folder)
+                folderContent(folder).disabled(moving)
             } else {
-                rootContent
+                rootContent.disabled(moving)
             }
         }
+        .background(SettingsDetailBackdrop())
     }
 
-    private func recoveryBanner(_ code: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "key.fill").foregroundStyle(.orange)
-                Text(verbatim: "Save your recovery code somewhere safe")
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                Button("Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                }
-                .controlSize(.small)
-                Button("I Saved It") {
-                    mainApp.send(.dismissVaultRecoveryCode)
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+    private func importProgress(_ progress: VaultImportCoordinator.Progress) -> some View {
+        let style = surfaceStyle
+        let completedAll = !progress.isRunning && progress.moved == progress.total && progress.error == nil
+        let accent: Color = completedAll ? .green : (progress.isRunning ? .accentColor : .orange)
+        return HStack(spacing: Theme.Spacing.md) {
+            if progress.isRunning {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: completedAll ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(accent)
             }
-            Text(verbatim: code)
-                .font(.system(size: 11, design: .monospaced))
-                .textSelection(.enabled)
-                .foregroundStyle(.primary)
-            Text(verbatim: "You’ll need this code if macOS Keychain is ever reset after an app rebuild or Mac migration.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                HStack(spacing: 6) {
+                    Text(verbatim: "\(progress.moved.formatted()) of \(progress.total.formatted()) moved to \(progress.destination)")
+                        .font(.callout.weight(.medium))
+                        .monospacedDigit()
+                        .lineLimit(2)
+                    if let fileName = progress.failedFileName, !progress.isRunning {
+                        SettingsStatusBadge(title: fileName, tint: .orange)
+                    }
+                }
+                if progress.isRunning {
+                    ProgressView(value: Double(progress.moved), total: Double(max(1, progress.total)))
+                        .progressViewStyle(.linear)
+                    if progress.isStopping {
+                        Text("Stopping after the current item…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let error = progress.error {
+                    Text(
+                        verbatim: progress.hasPartialCommitWarning || progress.remaining == 0
+                            ? error
+                            : "\(error) \(progress.remaining.formatted()) remaining item\(progress.remaining == 1 ? "" : "s") stayed in the review list."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else if progress.isStopping && progress.moved < progress.total {
+                    Text(
+                        verbatim: "Stopped · \(progress.remaining.formatted()) remaining item\(progress.remaining == 1 ? "" : "s") stayed in the review list. Completed moves are in the vault."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else if completedAll {
+                    Text("All selected items were encrypted and moved.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: Theme.Spacing.md)
+            if progress.isRunning {
+                Button(progress.isStopping ? "Stopping…" : "Stop") { mainApp.send(.cancelVaultImport) }
+                    .disabled(progress.isStopping)
+            } else {
+                if progress.moved > 0 {
+                    Button("Show in Vault") { showDestination(progress) }
+                }
+                Button("Done") { mainApp.send(.dismissVaultImport) }
+            }
         }
+        .controlSize(.small)
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(.orange.opacity(0.10))
+        .background(accent.opacity(style.isDark ? 0.10 : 0.07))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(accent.opacity(style.highContrast ? 0.55 : 0.22))
+                .frame(height: style.hairlineWidth)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Vault move progress")
+    }
+
+    private func showDestination(_ progress: VaultImportCoordinator.Progress) {
+        searchQuery = ""
+        openFolderID = nil
+        folderSubpath = ""
+        let hidden = progress.target == .hidden
+        if hidden == vault.viewingHiddenVault {
+            openBatch = progress.batchFolder
+        } else {
+            pendingBatch = progress.batchFolder
+            mainApp.send(hidden ? .enterHiddenVault : .exitHiddenVault)
+        }
+        showingScanner = false
+        mainApp.send(.dismissVaultImport)
+    }
+
+    private func confirmationAlert(_ action: VaultConfirmation) -> Alert {
+        switch action {
+        case .move(let request):
+            return Alert(
+                title: Text(verbatim: request.confirmationTitle),
+                message: Text(verbatim: request.confirmationDetail),
+                primaryButton: .default(Text("Move")) { mainApp.send(.importVaultItems(request)) },
+                secondaryButton: .cancel())
+        case .restore(let item):
+            return Alert(
+                title: Text(verbatim: "Restore “\(item.originalName)”?"),
+                message: Text(verbatim: "This item will leave the vault and become visible in \(item.originalParentPath)."),
+                primaryButton: .default(Text("Restore")) { mainApp.send(.restoreVaultItem(item.id)) },
+                secondaryButton: .cancel())
+        case .delete(let item):
+            return Alert(
+                title: Text(verbatim: "Permanently delete “\(item.originalName)”?"),
+                message: Text("This removes the vault copy and cannot be undone."),
+                primaryButton: .destructive(Text("Delete Permanently")) { mainApp.send(.deleteVaultItem(item.id)) },
+                secondaryButton: .cancel())
+        }
     }
 
     private var toolbar: some View {
@@ -263,26 +461,21 @@ struct PrivateVaultSettingsView: View {
             .frame(width: 170)
 
             if !showingScanner {
-                Button {
-                    addItems(foldersOnly: false)
+                Menu {
+                    Button("Add Files…") { addItems(foldersOnly: false) }
+                    Button("Add Folder…") { addItems(foldersOnly: true) }
                 } label: {
-                    Label("Add Files…", systemImage: "plus")
+                    Label("Add", systemImage: "plus")
                 }
-                Button {
-                    addItems(foldersOnly: true)
-                } label: {
-                    Label("Add Folder…", systemImage: "folder.badge.plus")
-                }
+                .fixedSize()
+                .disabled(moving || vault.pendingRecoveryCode != nil || vault.migrationProgress != nil || activeFolder != nil)
+                .help("Move files or folders into the current vault folder")
                 TextField("Search vault…", text: $searchQuery)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 110, maxWidth: 190)
             }
             Spacer()
             if !showingScanner {
-                Text(verbatim: "\(filteredRootItems.count.formatted()) item\(filteredRootItems.count == 1 ? "" : "s")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
                 Button {
                     blurPreviews.toggle()
                 } label: {
@@ -313,21 +506,29 @@ struct PrivateVaultSettingsView: View {
     }
 
     private var breadcrumbBar: some View {
-        HStack(spacing: 6) {
+        let style = surfaceStyle
+        return HStack(spacing: 8) {
             Button {
                 if !folderSubpath.isEmpty {
                     let parts = folderSubpath.split(separator: "/").dropLast()
                     folderSubpath = parts.joined(separator: "/")
                 } else if openFolderID != nil {
                     openFolderID = nil
+                } else if openBatch != nil {
+                    openBatch = nil
                 } else if vault.viewingHiddenVault {
                     mainApp.send(.exitHiddenVault)
                 }
+                searchQuery = ""
             } label: {
                 Label("Back", systemImage: "chevron.left")
                     .font(.caption.weight(.medium))
             }
             .buttonStyle(.borderless)
+
+            if vault.viewingHiddenVault {
+                SettingsStatusBadge(title: "Hidden Vault", systemImage: "eye.slash.fill", tint: .indigo)
+            }
 
             Text(verbatim: breadcrumbText)
                 .font(.caption)
@@ -338,11 +539,12 @@ struct PrivateVaultSettingsView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 7)
-        .background(.quaternary.opacity(0.25))
+        .background(style.isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.025))
     }
 
     private var breadcrumbText: String {
         var parts: [String] = [vault.viewingHiddenVault ? "Hidden Vault" : "Private Vault"]
+        if let openBatch { parts.append(openBatch) }
         if let folder = activeFolder {
             parts.append(folder.originalName)
             if !folderSubpath.isEmpty {
@@ -352,17 +554,8 @@ struct PrivateVaultSettingsView: View {
         return parts.joined(separator: "  ›  ")
     }
 
-    private var filteredRootItems: [PrivateVaultService.Item] {
-        let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return vault.items }
-        return vault.items.filter { item in
-            item.originalName.lowercased().contains(needle)
-                || item.entries.contains { $0.relativePath.lowercased().contains(needle) }
-        }
-    }
-
     private var showsHiddenVaultTile: Bool {
-        vault.hiddenVaultRevealed && !vault.viewingHiddenVault
+        openBatch == nil && vault.hiddenVaultRevealed && !vault.viewingHiddenVault
     }
 
     private var visibleNavIDs: [String] {
@@ -371,7 +564,9 @@ struct PrivateVaultSettingsView: View {
         }
         var ids: [String] = []
         if showsHiddenVaultTile { ids.append("portal:hidden-vault") }
-        ids.append(contentsOf: filteredRootItems.map(\.id))
+        let entries = listing
+        ids.append(contentsOf: entries.batches.map(\.id))
+        ids.append(contentsOf: entries.items.map(\.id))
         return ids
     }
 
@@ -410,7 +605,7 @@ struct PrivateVaultSettingsView: View {
     }
 
     private func handleKey(keyCode: UInt16, hasModifiers: Bool) -> Bool {
-        guard vault.isUnlocked, !showingScanner, !hasModifiers else { return false }
+        guard vault.isUnlocked, !showingScanner, !moving, confirmation == nil, !hasModifiers else { return false }
         if NSApp.keyWindow?.firstResponder is NSTextView { return false }
 
         let ids = visibleNavIDs
@@ -442,6 +637,9 @@ struct PrivateVaultSettingsView: View {
             } else if openFolderID != nil {
                 openFolderID = nil
                 return true
+            } else if openBatch != nil {
+                openBatch = nil
+                return true
             } else if vault.viewingHiddenVault {
                 mainApp.send(.exitHiddenVault)
                 return true
@@ -470,6 +668,7 @@ struct PrivateVaultSettingsView: View {
             switch child.kind {
             case .subfolder(let fullSubpath):
                 folderSubpath = fullSubpath
+            searchQuery = ""
             case .file(let entry):
                 mainApp.send(.toggleVaultQuickLook(folder.id, entryID: entry.id))
             }
@@ -479,10 +678,15 @@ struct PrivateVaultSettingsView: View {
             mainApp.send(.enterHiddenVault)
             return
         }
-        guard let item = filteredRootItems.first(where: { $0.id == id }) else { return }
+        if let folder = listing.batches.first(where: { $0.id == id }) {
+            browseBatch(folder)
+            return
+        }
+        guard let item = listing.items.first(where: { $0.id == id }) else { return }
         if item.isDirectory {
             openFolderID = item.id
             folderSubpath = ""
+            searchQuery = ""
         } else {
             mainApp.send(.toggleVaultQuickLook(item.id, entryID: nil))
         }
@@ -500,14 +704,26 @@ struct PrivateVaultSettingsView: View {
             mainApp.send(.enterHiddenVault)
             return
         }
-        guard let item = filteredRootItems.first(where: { $0.id == id }) else { return }
+        if let folder = listing.batches.first(where: { $0.id == id }) {
+            browseBatch(folder)
+            return
+        }
+        guard let item = listing.items.first(where: { $0.id == id }) else { return }
         openRootItem(item)
+    }
+
+    private func browseBatch(_ folder: VaultListing.Batch) {
+        openBatch = folder.name
+        searchQuery = ""
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        ensureValidSelection()
     }
 
     @ViewBuilder
     private var rootContent: some View {
-        let items = filteredRootItems
-        if items.isEmpty && !showsHiddenVaultTile {
+        let entries = listing
+        let items = entries.items
+        if items.isEmpty && entries.batches.isEmpty && !showsHiddenVaultTile {
             emptyState
         } else if isGrid {
             GeometryReader { proxy in
@@ -519,11 +735,19 @@ struct PrivateVaultSettingsView: View {
                             spacing: 12
                         ) {
                             if showsHiddenVaultTile {
-                                HiddenVaultGridTile(
+                                VaultFolderGridTile(
                                     selected: selectedItemID == "portal:hidden-vault",
                                     onSelect: { selectedItemID = "portal:hidden-vault" },
                                     onOpen: { mainApp.send(.enterHiddenVault) })
                                     .id("portal:hidden-vault")
+                            }
+                            ForEach(entries.batches) { folder in
+                                VaultFolderGridTile(
+                                    batch: folder,
+                                    selected: selectedItemID == folder.id,
+                                    onSelect: { selectedItemID = folder.id },
+                                    onOpen: { browseBatch(folder) })
+                                    .id(folder.id)
                             }
                             ForEach(items) { item in
                                 VaultGridCard(
@@ -538,11 +762,11 @@ struct PrivateVaultSettingsView: View {
                                         selectedItemID = item.id
                                         mainApp.send(.toggleVaultQuickLook(item.id, entryID: nil))
                                     },
-                                    onRestore: { mainApp.send(.restoreVaultItem(item.id)) },
+                                    onRestore: { confirmation = .restore(item) },
                                     onMoveVaultKind: { target in
                                         mainApp.send(.moveVaultItemToKind(item.id, target))
                                     },
-                                    onDelete: { mainApp.send(.deleteVaultItem(item.id)) })
+                                    onDelete: { confirmation = .delete(item) })
                                     .id(item.id)
                             }
                         }
@@ -564,11 +788,19 @@ struct PrivateVaultSettingsView: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         if showsHiddenVaultTile {
-                            HiddenVaultListTile(
+                            VaultFolderListTile(
                                 selected: selectedItemID == "portal:hidden-vault",
                                 onSelect: { selectedItemID = "portal:hidden-vault" },
                                 onOpen: { mainApp.send(.enterHiddenVault) })
                                 .id("portal:hidden-vault")
+                        }
+                        ForEach(entries.batches) { folder in
+                            VaultFolderListTile(
+                                batch: folder,
+                                selected: selectedItemID == folder.id,
+                                onSelect: { selectedItemID = folder.id },
+                                onOpen: { browseBatch(folder) })
+                                .id(folder.id)
                         }
                         ForEach(items) { item in
                             VaultListRow(
@@ -583,11 +815,11 @@ struct PrivateVaultSettingsView: View {
                                     selectedItemID = item.id
                                     mainApp.send(.toggleVaultQuickLook(item.id, entryID: nil))
                                 },
-                                onRestore: { mainApp.send(.restoreVaultItem(item.id)) },
+                                onRestore: { confirmation = .restore(item) },
                                 onMoveVaultKind: { target in
                                     mainApp.send(.moveVaultItemToKind(item.id, target))
                                 },
-                                onDelete: { mainApp.send(.deleteVaultItem(item.id)) })
+                                onDelete: { confirmation = .delete(item) })
                                 .id(item.id)
                         }
                     }
@@ -680,22 +912,26 @@ struct PrivateVaultSettingsView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: Theme.Spacing.sm) {
+        VStack {
             Spacer()
-            Image(systemName: vault.viewingHiddenVault ? "eye.slash.fill" : "tray")
-                .font(.system(size: 32))
-                .foregroundStyle(.secondary)
-            Text(verbatim: vault.viewingHiddenVault ? "Hidden Vault is empty" : "Your Private Vault is empty")
-                .font(.headline)
-            Text(
-                verbatim: vault.viewingHiddenVault
-                    ? "Add sensitive files or folders here. They stay hidden until you type PVH inside Private Vault."
-                    : "Add files or whole folders here, or choose Move to Private Vault in File Search (⌘K)."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 360)
+            if !searchQuery.isEmpty {
+                SettingsEmptyState(
+                    systemImage: "magnifyingglass",
+                    title: "No matching items",
+                    subtitle: "Try a different name or clear the search filter.")
+            } else if vault.viewingHiddenVault {
+                SettingsEmptyState(
+                    systemImage: "eye.slash.fill",
+                    title: "Hidden Vault is empty",
+                    subtitle: "Use Smart Scanner or add files here. Type PVH followed by a space in the launcher to return.",
+                    tint: .indigo)
+            } else {
+                SettingsEmptyState(
+                    systemImage: "tray",
+                    title: "Your Private Vault is empty",
+                    subtitle: "Add files or whole folders here, or choose Move to Private Vault in File Search (⌘K).",
+                    tint: .indigo)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -705,6 +941,7 @@ struct PrivateVaultSettingsView: View {
         if item.isDirectory {
             openFolderID = item.id
             folderSubpath = ""
+            searchQuery = ""
         } else {
             mainApp.send(.openVaultItem(item.id, entryID: nil))
         }
@@ -714,35 +951,14 @@ struct PrivateVaultSettingsView: View {
         switch child.kind {
         case .subfolder(let fullSubpath):
             folderSubpath = fullSubpath
+            searchQuery = ""
         case .file(let entry):
             mainApp.send(.openVaultItem(folderID, entryID: entry.id))
         }
     }
 
     private func folderChildren(of folder: PrivateVaultService.Item, at subpath: String) -> [FolderChild] {
-        let prefix = subpath.isEmpty ? "" : (subpath + "/")
-        var seenDirs = Set<String>()
-        var result: [FolderChild] = []
-        for entry in folder.entries {
-            guard entry.relativePath.hasPrefix(prefix) else { continue }
-            let remainder = String(entry.relativePath.dropFirst(prefix.count))
-            if let slash = remainder.firstIndex(of: "/") {
-                let dirName = String(remainder[..<slash])
-                if seenDirs.insert(dirName).inserted {
-                    let full = prefix + dirName
-                    result.append(FolderChild(id: "dir:\(full)", name: dirName, byteSize: 0, kind: .subfolder(full)))
-                }
-            } else {
-                result.append(
-                    FolderChild(id: entry.id, name: remainder, byteSize: entry.byteSize, kind: .file(entry)))
-            }
-        }
-        return result.sorted { a, b in
-            let aDir = a.isFolder
-            let bDir = b.isFolder
-            if aDir != bDir { return aDir }
-            return a.name.localizedStandardCompare(b.name) == .orderedAscending
-        }
+        VaultListing.children(of: folder, at: subpath, query: searchQuery)
     }
 
     private func addItems(foldersOnly: Bool) {
@@ -750,72 +966,73 @@ struct PrivateVaultSettingsView: View {
         panel.canChooseDirectories = foldersOnly
         panel.canChooseFiles = !foldersOnly
         panel.allowsMultipleSelection = true
-        panel.prompt = "Move to Vault"
+        panel.prompt = "Review Move"
         panel.message = foldersOnly
             ? "Choose folders to encrypt and move inside your vault."
             : "Choose files to encrypt and move inside your vault."
         NSApp.activate()
         guard panel.runModal() == .OK else { return }
         let target: PrivateVaultService.VaultKind = vault.viewingHiddenVault ? .hidden : .standard
-        for url in panel.urls {
-            mainApp.send(.addVaultFile(url.path, moveOriginal: true, targetVault: target))
-        }
+        guard !panel.urls.isEmpty else { return }
+        confirmation = .move(
+            VaultImportRequest(paths: panel.urls.map(\.path), target: target, batchFolder: openBatch))
     }
 }
 
-private struct FolderChild: Identifiable {
-    enum Kind {
-        case subfolder(String)
-        case file(PrivateVaultService.DirectoryEntry)
-    }
+private typealias FolderChild = VaultListing.Child
 
-    let id: String
-    let name: String
-    let byteSize: Int64
-    let kind: Kind
-
-    var isFolder: Bool {
-        if case .subfolder = kind { return true }
-        return false
-    }
-}
-
-private struct HiddenVaultGridTile: View {
+private struct VaultFolderGridTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
+    var batch: VaultListing.Batch? = nil
     let selected: Bool
     let onSelect: () -> Void
     let onOpen: () -> Void
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
+        let isHiddenPortal = batch == nil
+        let tileTint: Color = isHiddenPortal ? .indigo : .blue
         VStack(alignment: .leading, spacing: 6) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(.indigo.opacity(0.18))
-                Image(systemName: "folder.badge.gearshape")
-                    .font(.system(size: 38))
-                    .foregroundStyle(.indigo)
+                    .fill(tileTint.opacity(style.isDark ? 0.16 : 0.11))
+                Image(systemName: isHiddenPortal ? "folder.badge.gearshape" : "folder.fill")
+                    .font(.system(size: 36, weight: .medium))
+                    .foregroundStyle(tileTint)
             }
             .frame(minWidth: 0, maxWidth: .infinity)
             .frame(height: 112)
             .clipped()
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(.indigo.opacity(0.35), lineWidth: 1))
+                    .strokeBorder(
+                        tileTint.opacity(style.highContrast ? 0.60 : 0.28),
+                        lineWidth: style.hairlineWidth))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: "Hidden Vault")
+                Text(verbatim: batch?.name ?? "Hidden Vault")
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                Text(verbatim: "Protected container")
+                    .truncationMode(.middle)
+                Text(verbatim: batch?.detail ?? "Protected container")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .monospacedDigit()
             }
 
             HStack {
                 Button("Open", action: onOpen)
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
+                    .tint(tileTint)
                 Spacer()
             }
         }
@@ -823,10 +1040,12 @@ private struct HiddenVaultGridTile: View {
         .frame(minWidth: 0, maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.indigo.opacity(selected ? 0.18 : 0.09)))
+                .fill(selected ? tileTint.opacity(style.isDark ? 0.20 : 0.14) : style.cardFill))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.indigo.opacity(0.35), lineWidth: selected ? 2 : 0.75))
+                .strokeBorder(
+                    selected ? Color.accentColor : tileTint.opacity(style.highContrast ? 0.65 : 0.26),
+                    lineWidth: selected ? 1.75 : style.hairlineWidth))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
@@ -837,37 +1056,63 @@ private struct HiddenVaultGridTile: View {
     }
 }
 
-private struct HiddenVaultListTile: View {
+private struct VaultFolderListTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
+    var batch: VaultListing.Batch? = nil
     let selected: Bool
     let onSelect: () -> Void
     let onOpen: () -> Void
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
+        let isHiddenPortal = batch == nil
+        let tileTint: Color = isHiddenPortal ? .indigo : .blue
         HStack(spacing: Theme.Spacing.md) {
-            Image(systemName: "folder.badge.gearshape")
-                .font(.system(size: 22))
-                .foregroundStyle(.indigo)
-                .frame(width: 44, height: 34)
-                .background(.indigo.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(tileTint.opacity(style.isDark ? 0.16 : 0.12))
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        tileTint.opacity(style.highContrast ? 0.55 : 0.28),
+                        lineWidth: style.hairlineWidth)
+                Image(systemName: isHiddenPortal ? "folder.badge.gearshape" : "folder.fill")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(tileTint)
+            }
+            .frame(width: 44, height: 34)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: "Hidden Vault")
+                Text(verbatim: batch?.name ?? "Hidden Vault")
                     .fontWeight(.semibold)
-                Text(verbatim: "Protected container · click Open or press Space")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(verbatim: batch?.detail ?? "Protected container · click Open or press Space")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
             Spacer()
             Button("Open", action: onOpen)
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
-                .tint(.indigo)
+                .tint(tileTint)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.indigo.opacity(selected ? 0.20 : 0.10)))
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(selected ? tileTint.opacity(style.isDark ? 0.22 : 0.14) : style.cardFill))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+                .strokeBorder(
+                    selected ? Color.accentColor : tileTint.opacity(style.highContrast ? 0.60 : 0.24),
+                    lineWidth: selected ? 1.5 : style.hairlineWidth))
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
         .onTapGesture {
@@ -878,6 +1123,10 @@ private struct HiddenVaultListTile: View {
 }
 
 private struct VaultGridCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     let item: PrivateVaultService.Item
     let selected: Bool
     let blurred: Bool
@@ -891,6 +1140,11 @@ private struct VaultGridCard: View {
     let onDelete: () -> Void
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
         VStack(alignment: .leading, spacing: 6) {
             // Strictly bounded container prevents wide thumbnail aspect ratios from overflowing neighbors.
             ZStack(alignment: .topLeading) {
@@ -910,7 +1164,7 @@ private struct VaultGridCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+                            .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
 
                 Text(verbatim: badgeLabel)
                     .font(.system(size: 10, weight: .semibold))
@@ -953,10 +1207,10 @@ private struct VaultGridCard: View {
         .frame(minWidth: 0, maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.09)))
+                .fill(selected ? Color.accentColor.opacity(style.isDark ? 0.20 : 0.14) : style.cardFill))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.07), lineWidth: selected ? 2 : 0.5))
+                .strokeBorder(selected ? Color.accentColor : style.cardStroke, lineWidth: selected ? 1.75 : style.hairlineWidth))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
@@ -1002,6 +1256,10 @@ private struct VaultGridCard: View {
 }
 
 private struct VaultListRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     let item: PrivateVaultService.Item
     let selected: Bool
     let blurred: Bool
@@ -1015,6 +1273,11 @@ private struct VaultListRow: View {
     let onDelete: () -> Void
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
         HStack(spacing: Theme.Spacing.md) {
             Color.clear
                 .frame(width: 44, height: 34)
@@ -1031,7 +1294,7 @@ private struct VaultListRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                        .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -1039,12 +1302,7 @@ private struct VaultListRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if item.isDirectory {
-                        Text(verbatim: "Folder")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.blue)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.blue.opacity(0.14), in: Capsule())
+                        SettingsStatusBadge(title: "Folder", tint: .blue)
                     }
                 }
                 Text(verbatim: subtitle)
@@ -1070,10 +1328,10 @@ private struct VaultListRow: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08)))
+                .fill(selected ? Color.accentColor.opacity(style.isDark ? 0.20 : 0.14) : style.cardFill))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+                .strokeBorder(selected ? Color.accentColor : style.cardStroke, lineWidth: selected ? 1.5 : style.hairlineWidth))
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
         .onTapGesture {
@@ -1107,6 +1365,10 @@ private struct VaultListRow: View {
 }
 
 private struct VaultFolderChildGridCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     let parentItemID: String
     let child: FolderChild
     let selected: Bool
@@ -1115,6 +1377,11 @@ private struct VaultFolderChildGridCard: View {
     let onOpen: () -> Void
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
         let entryID: String? = {
             if case .file(let entry) = child.kind { return entry.id }
             return nil
@@ -1134,6 +1401,9 @@ private struct VaultFolderChildGridCard: View {
                 }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
             Text(verbatim: child.name)
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
@@ -1152,10 +1422,10 @@ private struct VaultFolderChildGridCard: View {
         .frame(minWidth: 0, maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.09)))
+                .fill(selected ? Color.accentColor.opacity(style.isDark ? 0.20 : 0.14) : style.cardFill))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.07), lineWidth: selected ? 2 : 0.5))
+                .strokeBorder(selected ? Color.accentColor : style.cardStroke, lineWidth: selected ? 1.75 : style.hairlineWidth))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
@@ -1167,6 +1437,10 @@ private struct VaultFolderChildGridCard: View {
 }
 
 private struct VaultFolderChildListRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     let parentItemID: String
     let child: FolderChild
     let selected: Bool
@@ -1175,6 +1449,11 @@ private struct VaultFolderChildListRow: View {
     let onOpen: () -> Void
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
         let entryID: String? = {
             if case .file(let entry) = child.kind { return entry.id }
             return nil
@@ -1193,6 +1472,9 @@ private struct VaultFolderChildListRow: View {
                 }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: child.name)
                     .lineLimit(1)
@@ -1210,10 +1492,10 @@ private struct VaultFolderChildListRow: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08)))
+                .fill(selected ? Color.accentColor.opacity(style.isDark ? 0.20 : 0.14) : style.cardFill))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+                .strokeBorder(selected ? Color.accentColor : style.cardStroke, lineWidth: selected ? 1.5 : style.hairlineWidth))
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: onOpen)
         .onTapGesture {
@@ -1294,6 +1576,7 @@ private struct VaultThumbnailView: View {
             }
             guard let data = await mainApp.fetchVaultThumbnail(
                 itemID: itemID, entryID: entryID, maxPixel: Int(maxPixel)),
+                !Task.isCancelled, mainApp.status.privateVault.isUnlocked,
                 let decoded = NSImage(data: data)
             else { return }
             PrivateVaultThumbnailCache.store(decoded, key: key)

@@ -5,6 +5,8 @@ import SwiftUI
 struct PermissionsSettingsView: View {
     @Environment(AppCore.self) private var core
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var appControl = Permissions.appControlAccess()
     @State private var fullDiskAccess = Permissions.hasFullDiskAccess()
     @State private var calendarAccess = Permissions.calendarAccess()
@@ -12,159 +14,125 @@ struct PermissionsSettingsView: View {
     private let refreshTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        let isDark = scheme == .dark
+        let highContrast = contrast == .increased
         Form {
             Section {
-                LabeledContent {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        HStack(spacing: Theme.Spacing.xs) {
-                            Image(
-                                systemName: appControl == .granted
-                                    ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                            )
-                            .accessibilityHidden(true)
-                            Text(appControl.title)
-                        }
-                        .foregroundStyle(appControl == .granted ? Color.green : .orange)
-                        Button(appControl == .notGranted ? "Grant Access…" : "Open…") {
-                            Permissions.openAccessibilitySettings()
-                        }
-                        .help("Opens Privacy & Security › \(Permissions.appControlName).")
+                PermissionRow(
+                    symbol: "accessibility.fill",
+                    tint: SettingsTab.permissions.tint,
+                    status: appControlStatus,
+                    isDark: isDark,
+                    highContrast: highContrast,
+                    buttonTitle: appControl == .notGranted ? "Grant Access…" : "Open…",
+                    helpText: "Opens Privacy & Security › \(Permissions.appControlName)."
+                ) {
+                    SettingsRowTitle(.permissionsAccessibility, PrivacySettings.current.appControl)
+                } subtitle: {
+                    if appControl == .limited {
+                        Text("iFinder can control only the apps you choose.")
+                    } else {
+                        Text("Allows pasting and window management.")
                     }
-                } label: {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        SettingsSymbolTile(
-                            symbol: "accessibility.fill", tint: SettingsTab.permissions.tint, scale: .feature)
-                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                            SettingsRowTitle(.permissionsAccessibility, PrivacySettings.current.appControl)
-                            Group {
-                                if appControl == .limited {
-                                    Text("iFinder can control only the apps you choose.")
-                                } else {
-                                    Text("Allows pasting and window management.")
-                                }
-                            }
-                            .foregroundStyle(.secondary)
-                        }
-                    }
+                } action: {
+                    Permissions.openAccessibilitySettings()
                 }
             } header: {
                 SettingsSectionHeader(.permissionsAccessibility)
+                    .settingsSectionHeader()
             }
 
             Section {
-                LabeledContent {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        HStack(spacing: Theme.Spacing.xs) {
-                            Image(systemName: fullDiskAccessStatus.symbol)
-                                .accessibilityHidden(true)
-                            Text(fullDiskAccessStatus.title)
-                        }
-                        .foregroundStyle(fullDiskAccessStatus.tint)
-                        Button(fullDiskAccess ? "Open…" : "Open Privacy Settings…") {
-                            Permissions.openFullDiskAccessSettings()
-                        }
-                        .help("Open Privacy & Security and select Full Disk Access.")
-                    }
-                } label: {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        SettingsSymbolTile(symbol: "internaldrive.fill", tint: .gray, scale: .feature)
-                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                            SettingsRowTitle(.permissionsFullDiskAccess, "Full Disk Access")
-                            Text("Allows File Search and finding protected app leftovers.")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                PermissionRow(
+                    symbol: "internaldrive.fill",
+                    tint: .gray,
+                    status: fullDiskAccessStatus,
+                    isDark: isDark,
+                    highContrast: highContrast,
+                    buttonTitle: fullDiskAccess ? "Open…" : "Open Privacy Settings…",
+                    helpText: "Open Privacy & Security and select Full Disk Access."
+                ) {
+                    SettingsRowTitle(.permissionsFullDiskAccess, "Full Disk Access")
+                } subtitle: {
+                    Text("Allows File Search and finding protected app leftovers.")
+                } action: {
+                    Permissions.openFullDiskAccessSettings()
                 }
             } header: {
                 SettingsSectionHeader(.permissionsFullDiskAccess)
+                    .settingsSectionHeader()
             } footer: {
                 if #available(macOS 27.3, *) {
                     Text("Open Privacy & Security and select Full Disk Access.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
             Section {
-                LabeledContent {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        HStack(spacing: Theme.Spacing.xs) {
-                            Image(systemName: calendarStatus.symbol)
-                                .accessibilityHidden(true)
-                            Text(calendarStatus.title)
-                        }
-                        .foregroundStyle(calendarStatus.tint)
-                        Button(calendarNeedsPrompt ? "Grant Access…" : "Open…") {
-                            // Settings lists no app TCC was never asked about, so asking is the way in.
-                            if calendarNeedsPrompt {
-                                Task {
-                                    guard await core.calendarCoordinator.setCalendarEnabled(true) else {
-                                        return
-                                    }
-                                    mainApp.send(.reloadCalendar)
-                                }
-                            } else {
-                                Permissions.openCalendarSettings()
+                PermissionRow(
+                    symbol: "calendar",
+                    tint: SettingsTab.calendar.tint,
+                    status: calendarStatus,
+                    isDark: isDark,
+                    highContrast: highContrast,
+                    buttonTitle: calendarNeedsPrompt ? "Grant Access…" : "Open…",
+                    helpText: calendarNeedsPrompt
+                        ? "Turns the calendar on, then asks macOS for access."
+                        : "Opens Privacy & Security › Calendars."
+                ) {
+                    SettingsRowTitle(.permissionsCalendars, "Calendars")
+                } subtitle: {
+                    Text("Allows joining your next meeting.")
+                } action: {
+                    // Settings lists no app TCC was never asked about, so asking is the way in.
+                    if calendarNeedsPrompt {
+                        Task {
+                            guard await core.calendarCoordinator.setCalendarEnabled(true) else {
+                                return
                             }
+                            mainApp.send(.reloadCalendar)
                         }
-                        .help(
-                            calendarNeedsPrompt
-                                ? "Turns the calendar on, then asks macOS for access."
-                                : "Opens Privacy & Security › Calendars.")
-                    }
-                } label: {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        SettingsSymbolTile(
-                            symbol: "calendar", tint: SettingsTab.calendar.tint, scale: .feature)
-                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                            SettingsRowTitle(.permissionsCalendars, "Calendars")
-                            Text("Allows joining your next meeting.")
-                                .foregroundStyle(.secondary)
-                        }
+                    } else {
+                        Permissions.openCalendarSettings()
                     }
                 }
             } header: {
                 SettingsSectionHeader(.permissionsCalendars)
+                    .settingsSectionHeader()
             }
 
             Section {
-                LabeledContent {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        HStack(spacing: Theme.Spacing.xs) {
-                            Image(systemName: microphoneStatus.symbol)
-                                .accessibilityHidden(true)
-                            Text(microphoneStatus.title)
+                PermissionRow(
+                    symbol: "mic.fill",
+                    tint: SettingsTab.dictation.tint,
+                    status: microphoneStatus,
+                    isDark: isDark,
+                    highContrast: highContrast,
+                    buttonTitle: microphoneAccess == .notDetermined ? "Grant Access…" : "Open…",
+                    helpText: microphoneAccess == .notDetermined
+                        ? "Asks macOS for microphone access."
+                        : "Opens Privacy & Security › Microphone."
+                ) {
+                    SettingsRowTitle(.permissionsMicrophone, "Microphone")
+                } subtitle: {
+                    Text("Allows dictating text.")
+                } action: {
+                    if microphoneAccess == .notDetermined {
+                        Task {
+                            _ = await Permissions.requestMicrophoneAccess()
+                            refresh()
                         }
-                        .foregroundStyle(microphoneStatus.tint)
-                        Button(microphoneAccess == .notDetermined ? "Grant Access…" : "Open…") {
-                            if microphoneAccess == .notDetermined {
-                                Task {
-                                    _ = await Permissions.requestMicrophoneAccess()
-                                    refresh()
-                                }
-                            } else {
-                                Permissions.openMicrophoneSettings()
-                            }
-                        }
-                        .help(
-                            microphoneAccess == .notDetermined
-                                ? "Asks macOS for microphone access."
-                                : "Opens Privacy & Security › Microphone.")
-                    }
-                } label: {
-                    HStack(spacing: Theme.Spacing.lg) {
-                        SettingsSymbolTile(
-                            symbol: "mic.fill", tint: SettingsTab.dictation.tint, scale: .feature)
-                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                            SettingsRowTitle(.permissionsMicrophone, "Microphone")
-                            Text("Allows dictating text.")
-                                .foregroundStyle(.secondary)
-                        }
+                    } else {
+                        Permissions.openMicrophoneSettings()
                     }
                 }
             } header: {
                 SettingsSectionHeader(.permissionsMicrophone)
+                    .settingsSectionHeader()
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.permissions)
         .onAppear(perform: refresh)
         .onReceive(refreshTimer) { _ in refresh() }
@@ -172,27 +140,44 @@ struct PermissionsSettingsView: View {
 
     private var calendarNeedsPrompt: Bool { calendarAccess == .notDetermined }
 
-    private var fullDiskAccessStatus: (title: String, symbol: String, tint: Color) {
-        fullDiskAccess
-            ? (String(localized: "Granted"), "checkmark.circle.fill", .green)
-            : (String(localized: "Not granted"), "exclamationmark.triangle.fill", .orange)
-    }
-
-    private var calendarStatus: (title: String, symbol: String, tint: Color) {
-        switch calendarAccess {
-        case .granted: return (String(localized: "Granted"), "checkmark.circle.fill", .green)
-        case .notDetermined:
-            return (String(localized: "Not asked yet"), "questionmark.circle.fill", .secondary)
-        case .denied: return (String(localized: "Not granted"), "exclamationmark.triangle.fill", .orange)
+    private var appControlStatus: PermissionStatus {
+        switch appControl {
+        case .granted:
+            PermissionStatus(title: appControl.title.resolved(), symbol: "checkmark.circle.fill", tone: .granted)
+        case .limited:
+            PermissionStatus(title: appControl.title.resolved(), symbol: "exclamationmark.triangle.fill", tone: .attention)
+        case .unverified:
+            PermissionStatus(title: appControl.title.resolved(), symbol: "questionmark.circle.fill", tone: .attention)
+        case .notGranted:
+            PermissionStatus(title: appControl.title.resolved(), symbol: "exclamationmark.triangle.fill", tone: .attention)
         }
     }
 
-    private var microphoneStatus: (title: String, symbol: String, tint: Color) {
-        switch microphoneAccess {
-        case .authorized: return (String(localized: "Granted"), "checkmark.circle.fill", .green)
+    private var fullDiskAccessStatus: PermissionStatus {
+        fullDiskAccess
+            ? PermissionStatus(title: String(localized: "Granted"), symbol: "checkmark.circle.fill", tone: .granted)
+            : PermissionStatus(title: String(localized: "Not granted"), symbol: "exclamationmark.triangle.fill", tone: .attention)
+    }
+
+    private var calendarStatus: PermissionStatus {
+        switch calendarAccess {
+        case .granted:
+            PermissionStatus(title: String(localized: "Granted"), symbol: "checkmark.circle.fill", tone: .granted)
         case .notDetermined:
-            return (String(localized: "Not asked yet"), "questionmark.circle.fill", .secondary)
-        default: return (String(localized: "Not granted"), "exclamationmark.triangle.fill", .orange)
+            PermissionStatus(title: String(localized: "Not asked yet"), symbol: "questionmark.circle.fill", tone: .neutral)
+        case .denied:
+            PermissionStatus(title: String(localized: "Not granted"), symbol: "exclamationmark.triangle.fill", tone: .attention)
+        }
+    }
+
+    private var microphoneStatus: PermissionStatus {
+        switch microphoneAccess {
+        case .authorized:
+            PermissionStatus(title: String(localized: "Granted"), symbol: "checkmark.circle.fill", tone: .granted)
+        case .notDetermined:
+            PermissionStatus(title: String(localized: "Not asked yet"), symbol: "questionmark.circle.fill", tone: .neutral)
+        default:
+            PermissionStatus(title: String(localized: "Not granted"), symbol: "exclamationmark.triangle.fill", tone: .attention)
         }
     }
 
@@ -208,5 +193,103 @@ struct PermissionsSettingsView: View {
         if calendar != calendarAccess { calendarAccess = calendar }
         let microphone = Permissions.microphoneAccess()
         if microphone != microphoneAccess { microphoneAccess = microphone }
+    }
+}
+
+private struct PermissionStatus {
+    enum Tone { case granted, attention, neutral }
+
+    let title: String
+    let symbol: String
+    let tone: Tone
+
+    func tint(isDark: Bool, highContrast: Bool) -> Color {
+        switch tone {
+        case .granted:
+            if isDark {
+                return highContrast
+                    ? Color(red: 0.48, green: 0.94, blue: 0.56)
+                    : Color(red: 0.36, green: 0.85, blue: 0.45)
+            }
+            return highContrast
+                ? Color(red: 0.04, green: 0.38, blue: 0.14)
+                : Color(red: 0.08, green: 0.50, blue: 0.20)
+        case .attention:
+            if isDark {
+                return highContrast
+                    ? Color(red: 1.0, green: 0.78, blue: 0.34)
+                    : Color(red: 1.0, green: 0.68, blue: 0.24)
+            }
+            return highContrast
+                ? Color(red: 0.52, green: 0.25, blue: 0.0)
+                : Color(red: 0.68, green: 0.36, blue: 0.0)
+        case .neutral:
+            return highContrast ? .primary : .secondary
+        }
+    }
+}
+
+private struct PermissionRow<Title: View, Subtitle: View>: View {
+    let symbol: String
+    let tint: IconTint
+    let status: PermissionStatus
+    let isDark: Bool
+    let highContrast: Bool
+    let buttonTitle: LocalizedStringResource
+    let helpText: LocalizedStringResource
+    let title: Title
+    let subtitle: Subtitle
+    let action: () -> Void
+
+    init(
+        symbol: String,
+        tint: IconTint,
+        status: PermissionStatus,
+        isDark: Bool,
+        highContrast: Bool,
+        buttonTitle: LocalizedStringResource,
+        helpText: LocalizedStringResource,
+        @ViewBuilder title: () -> Title,
+        @ViewBuilder subtitle: () -> Subtitle,
+        action: @escaping () -> Void
+    ) {
+        self.symbol = symbol
+        self.tint = tint
+        self.status = status
+        self.isDark = isDark
+        self.highContrast = highContrast
+        self.buttonTitle = buttonTitle
+        self.helpText = helpText
+        self.title = title()
+        self.subtitle = subtitle()
+        self.action = action
+    }
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: Theme.Spacing.md) {
+                SettingsStatusBadge(
+                    title: status.title,
+                    systemImage: status.symbol,
+                    tint: status.tint(isDark: isDark, highContrast: highContrast)
+                )
+                .fixedSize(horizontal: true, vertical: false)
+                Button(action: action) {
+                    Text(buttonTitle)
+                }
+                .help(Text(helpText))
+            }
+        } label: {
+            HStack(alignment: .center, spacing: Theme.Spacing.lg) {
+                SettingsSymbolTile(symbol: symbol, tint: tint, scale: .feature)
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                    title
+                    subtitle
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }

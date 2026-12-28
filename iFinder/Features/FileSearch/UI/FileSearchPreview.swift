@@ -21,6 +21,9 @@ struct FileSearchPreview: View {
                     .aspectRatio(Theme.Size.previewAspectRatio, contentMode: .fit)
                     .frame(maxWidth: .infinity)
                     .layoutPriority(1)
+                if !result.additionalMoments.isEmpty, result.moment?.isVideoMoment == true {
+                    MatchingVideoFrames(result: result, blurred: blurred)
+                }
                 ScrollView {
                     FileSearchInfoSection(result: result)
                 }
@@ -68,7 +71,7 @@ private struct FileSearchPreviewStage: View {
                 onQuickLook: canQuickLook ? onQuickLook : nil)
                 .blur(radius: blurred ? 20 : 0)
                 .clipShape(card)
-                .overlay(card.strokeBorder(Theme.Colors.cardStroke, lineWidth: 1))
+                .overlay(card.strokeBorder(Theme.Colors.separator.opacity(0.75), lineWidth: 0.5))
                 .overlay {
                     if blurred {
                         Button {
@@ -222,5 +225,75 @@ private struct FileSearchInfoSection: View {
         }.value
         guard !Task.isCancelled else { return }
         details = loaded
+    }
+}
+
+
+private struct MatchingVideoFrames: View {
+    @Environment(AppCore.self) private var core
+    @Environment(\.metrics) private var metrics
+    let result: FileSearchResult
+    let blurred: Bool
+
+    var body: some View {
+        let frames = ([result.moment].compactMap { $0 } + result.additionalMoments)
+            .sorted { $0.startMS < $1.startMS }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(frames, id: \.startMS) { frame in
+                    Button {
+                        core.fileSearchCoordinator.open(result.selecting(frame))
+                    } label: {
+                        VideoMomentTile(url: result.url, moment: frame, blurred: blurred)
+                            .overlay {
+                                if frame == result.moment {
+                                    RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
+                                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .help(blurred ? frame.timestamp : frame.excerpt)
+                    .accessibilityLabel("Play at \(frame.timestamp)")
+                }
+            }
+        }
+        .frame(height: 56)
+        .padding(.top, 8)
+    }
+}
+
+private struct VideoMomentTile: View {
+    @Environment(\.metrics) private var metrics
+    let url: URL
+    let moment: FileSearchResult.Moment
+    let blurred: Bool
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.black.opacity(0.25)
+            if !blurred, let thumbnail {
+                Image(nsImage: thumbnail).resizable().scaledToFill()
+                    .frame(width: 94, height: 54).clipped()
+            }
+            Label(moment.timestamp, systemImage: "play.fill")
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(.black.opacity(0.65), in: Capsule())
+                .padding(4)
+        }
+        .frame(width: 94, height: 54)
+        .clipShape(RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
+                .strokeBorder(Theme.Colors.separator.opacity(0.55), lineWidth: 0.5))
+        .task(id: "\(url.path)|\(moment.startMS)|\(blurred)") {
+            thumbnail = nil
+            guard !blurred else { return }
+            let image = await VideoFrameThumbnailCache.loadAsync(url: url, startMS: moment.startMS)
+            if !Task.isCancelled { thumbnail = image }
+        }
     }
 }

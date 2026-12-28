@@ -239,7 +239,7 @@ private struct FileSearchGridCard: View {
             .frame(height: metrics.scaled(112))
             .frame(maxWidth: .infinity)
             .clipShape(thumbShape)
-            .overlay(thumbShape.strokeBorder(Theme.Colors.cardStroke, lineWidth: 1))
+            .overlay(thumbShape.strokeBorder(Theme.Colors.separator.opacity(0.70), lineWidth: 0.5))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(result.name)

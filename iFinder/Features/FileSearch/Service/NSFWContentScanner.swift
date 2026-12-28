@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import CoreML
 import Foundation
+import FileIndexing
 import ImageIO
 import Vision
 
@@ -49,9 +50,15 @@ final class NSFWContentScanner {
         let score: Double
         let category: String
         let timestampMS: Int64?
+        let identity: ContentFileIdentity
+
+        var isCurrent: Bool {
+            ContentFileIdentity.read(at: URL(filePath: path, directoryHint: .notDirectory)) == identity
+        }
     }
 
     struct Status: Codable, Equatable, Sendable {
+        var scanID: UUID?
         var isScanning = false
         var scannedCount = 0
         var totalCount = 0
@@ -114,10 +121,7 @@ final class NSFWContentScanner {
 
     func clearResults() {
         cancel()
-        status.candidates = []
-        status.scannedCount = 0
-        status.totalCount = 0
-        status.lastError = nil
+        status = Status()
     }
 
     func removeCandidates(paths: Set<String>) {
@@ -132,6 +136,7 @@ final class NSFWContentScanner {
         cancel()
         generation &+= 1
         let ticket = generation
+        status.scanID = UUID()
         status.activeEngine = engine
         status.targetFolderPath = folder.path
         status.candidates = []
@@ -148,9 +153,14 @@ final class NSFWContentScanner {
 
         scanTask = Task { [weak self] in
             guard let self else { return }
-            let mediaFiles = await Task.detached(priority: .utility) {
+            let discovery = Task.detached(priority: .utility) {
                 Self.discoverMedia(in: folder)
-            }.value
+            }
+            let mediaFiles = await withTaskCancellationHandler {
+                await discovery.value
+            } onCancel: {
+                discovery.cancel()
+            }
             guard !Task.isCancelled else { return }
 
             await MainActor.run {
@@ -251,7 +261,8 @@ final class NSFWContentScanner {
                         byteSize: item.byteSize,
                         score: displayConfidence,
                         category: best.label,
-                        timestampMS: best.timestampMS)
+                        timestampMS: best.timestampMS,
+                        identity: item.identity)
                     self.status.candidates.append(candidate)
                     self.status.candidates.sort { $0.score > $1.score }
                 }
@@ -381,6 +392,10 @@ final class NSFWContentScanner {
                     for (idx, item) in mediaFiles.enumerated() {
                         if Task.isCancelled { break }
                         continuation.yield((idx, item.url.lastPathComponent, nil))
+                        guard ContentFileIdentity.read(at: item.url) == item.identity else {
+                            continuation.yield((idx + 1, item.url.lastPathComponent, nil))
+                            continue
+                        }
 
                         var top: (label: String, score: Double, ts: Int64?)?
                         if item.isVideo {
@@ -444,7 +459,8 @@ final class NSFWContentScanner {
                                 byteSize: item.byteSize,
                                 score: min(0.99, best.score),
                                 category: best.label,
-                                timestampMS: best.ts)
+                                timestampMS: best.ts,
+                                identity: item.identity)
                         }
                         continuation.yield((idx + 1, item.url.lastPathComponent, candidate))
                     }
@@ -561,7 +577,8 @@ final class NSFWContentScanner {
                                 byteSize: item.byteSize,
                                 score: min(0.99, best.1),
                                 category: best.0,
-                                timestampMS: best.2)
+                                timestampMS: best.2,
+                                identity: item.identity)
                         }
                         continuation.yield((idx + 1, candidate))
                     }
@@ -647,7 +664,8 @@ final class NSFWContentScanner {
     struct MediaFile: Sendable {
         let url: URL
         let isVideo: Bool
-        let byteSize: Int64
+        let identity: ContentFileIdentity
+        var byteSize: Int64 { identity.byteSize }
     }
 
     enum ScanFailure: LocalizedError {
@@ -670,24 +688,41 @@ final class NSFWContentScanner {
         }
     }
 
-    private nonisolated static func discoverMedia(in folder: URL) -> [MediaFile] {
+    nonisolated static func discoverMedia(in folder: URL) -> [MediaFile] {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        guard let enumerator = fm.enumerator(
-            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants])
+        let root = folder.standardizedFileURL
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .volumeIsLocalKey]
+        let resolved = root.resolvingSymlinksInPath()
+        guard root.isFileURL, !FileSearchPolicy.isInternalStorage(resolved.path),
+            !resolved.pathComponents.contains(where: { ["node_modules", "DerivedData"].contains($0) }),
+            let metadata = try? root.resourceValues(forKeys: keys),
+            metadata.isDirectory == true, metadata.isSymbolicLink != true, metadata.volumeIsLocal == true,
+            let enumerator = fm.enumerator(
+                at: root, includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles, .skipsPackageDescendants])
         else { return [] }
         var found: [MediaFile] = []
         for case let url as URL in enumerator {
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                values.isRegularFile == true,
-                values.isSymbolicLink != true
-            else { continue }
-            let ext = url.pathExtension.lowercased()
-            if imageExtensions.contains(ext) {
-                found.append(MediaFile(url: url, isVideo: false, byteSize: Int64(values.fileSize ?? 0)))
-            } else if videoExtensions.contains(ext) {
-                found.append(MediaFile(url: url, isVideo: true, byteSize: Int64(values.fileSize ?? 0)))
+            guard !Task.isCancelled else { break }
+            guard let values = try? url.resourceValues(forKeys: keys),
+                values.isSymbolicLink != true, values.volumeIsLocal == true
+            else {
+                enumerator.skipDescendants()
+                continue
             }
+            if values.isDirectory == true {
+                if FileSearchPolicy.isInternalStorage(url.path)
+                    || ["node_modules", "DerivedData"].contains(url.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            let isVideo = videoExtensions.contains(ext)
+            guard values.isRegularFile == true, isVideo || imageExtensions.contains(ext),
+                let identity = ContentFileIdentity.read(at: url)
+            else { continue }
+            found.append(MediaFile(url: url, isVideo: isVideo, identity: identity))
             if found.count >= 2_000 { break }
         }
         return found
@@ -697,6 +732,7 @@ final class NSFWContentScanner {
         from item: MediaFile,
         maxDimension: Int
     ) async -> [(CGImage, Int64?)] {
+        guard ContentFileIdentity.read(at: item.url) == item.identity else { return [] }
         if !item.isVideo {
             guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil) else { return [] }
             let opts: [CFString: Any] = [

@@ -16,7 +16,7 @@ struct PaletteSearchField: View {
                 if palette.query.isEmpty, !palette.isComposing {
                     Text(prompt)
                         .font(Font(font))
-                        .foregroundStyle(Theme.Colors.textTertiary)
+                        .foregroundStyle(Theme.Colors.textSecondary)
                         .lineLimit(1)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)

@@ -10,9 +10,10 @@ struct FallbacksSettingsView: View {
             Section {
                 let fallbacks = fallbacks
                 if fallbacks.isEmpty {
-                    Text("Nothing to offer — their features are off.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                    SettingsEmptyState(
+                        systemImage: "arrow.uturn.right",
+                        title: "Nothing to offer — their features are off.",
+                        tint: SettingsTab.fallbacks.tint)
                 } else {
                     ForEach(Array(fallbacks.enumerated()), id: \.element) { index, fallback in
                         FallbackRow(fallback: fallback, order: fallbacks, index: index)
@@ -26,7 +27,7 @@ struct FallbacksSettingsView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.fallbacks)
         .releasesFocusOnOutsideClick()
     }
@@ -52,6 +53,7 @@ private struct FallbackRow: View {
                 } label: {
                     Image(systemName: "chevron.up")
                 }
+                .controlSize(.small)
                 .disabled(index == 0)
                 .accessibilityLabel("Move \(entry.name) up")
                 Button {
@@ -59,6 +61,7 @@ private struct FallbackRow: View {
                 } label: {
                     Image(systemName: "chevron.down")
                 }
+                .controlSize(.small)
                 .disabled(index == order.count - 1)
                 .accessibilityLabel("Move \(entry.name) down")
                 Toggle("", isOn: enabledBinding)

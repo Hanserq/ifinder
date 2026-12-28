@@ -81,6 +81,7 @@ struct HyperKeySettingsSection: View {
     }
 
     private struct HyperKeyStatusRow: View {
+        @Environment(MainAppLink.self) private var mainApp
         let status: HyperKeyManager.Status
         let takeover: HyperKeyDiagnostics.Takeover?
         let isShowingDiagnostics: Bool
@@ -93,6 +94,8 @@ struct HyperKeySettingsSection: View {
                     Text(title).foregroundStyle(.secondary)
                     if status == .needsAccessibility {
                         Button("Grant Access…") { Permissions.openAccessibilitySettings() }
+                    } else if status == .needsKeyboardAccess {
+                        Button("Relaunch") { mainApp.send(.relaunchForHyperKey) }
                     }
                     Button(
                         isShowingDiagnostics ? "Hide Diagnostics" : "Diagnostics…", action: toggleDiagnostics)
@@ -107,7 +110,7 @@ struct HyperKeySettingsSection: View {
             case .active: return String(localized: "Active")
             case .needsAccessibility: return Permissions.appControlRequired
             case .blocked: return String(localized: "Blocked")
-            case .remapUnavailable: return String(localized: "Unavailable")
+            case .needsKeyboardAccess, .remapUnavailable: return String(localized: "Unavailable")
             case .paused: return String(localized: "Paused")
             }
         }
@@ -117,6 +120,7 @@ struct HyperKeySettingsSection: View {
             switch status {
             case .blocked(let appName):
                 return String(localized: "\(appName) runs its own Hyper Key. Quit it to use this one.")
+            case .needsKeyboardAccess: return HyperKeyManager.keyboardAccessMessage
             case .remapUnavailable:
                 return String(localized: "iFinder couldn’t confirm the Caps Lock mapping.")
             case .paused:
@@ -130,7 +134,7 @@ struct HyperKeySettingsSection: View {
             if takeover != nil { return Theme.Colors.destructive }
             switch status {
             case .active: return Theme.Colors.success
-            case .needsAccessibility, .paused: return Theme.Colors.warning
+            case .needsAccessibility, .needsKeyboardAccess, .paused: return Theme.Colors.warning
             case .off, .blocked, .remapUnavailable: return Theme.Colors.destructive
             }
         }

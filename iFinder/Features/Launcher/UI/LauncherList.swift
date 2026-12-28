@@ -27,6 +27,7 @@ struct LauncherList: View {
     let onActivateFavorite: (Int) -> Void
     let onFavoriteActions: (Int) -> Void
     let onDropped: () -> Void
+    var onConfigureSuggestions: (() -> Void)?
     var files: FileSection?
     /// The `Use "…" with` section, always last; nil when nothing is typed.
     var fallbacks: FallbackSection?
@@ -72,7 +73,7 @@ struct LauncherList: View {
 
     private enum Row: Identifiable {
         case header(String)
-        /// Its own case, because only this header carries a gear.
+        case suggestionsHeader
         case fallbackHeader(String)
         case card(LeadCard)
         case app(AppEntry)
@@ -82,6 +83,7 @@ struct LauncherList: View {
         var id: String {
             switch self {
             case .header(let title): return "header-" + title
+            case .suggestionsHeader: return "suggestions-header"
             case .fallbackHeader: return "fallback-header"
             case .card(let card): return card.rowID
             case .app(let app): return app.id
@@ -134,7 +136,7 @@ struct LauncherList: View {
             rows.append(contentsOf: meetings.map { .app($0) })
         }
         if !suggestions.isEmpty {
-            rows.append(.header(String(localized: "Suggestions")))
+            rows.append(.suggestionsHeader)
             rows.append(contentsOf: suggestions.map { .app($0) })
         }
         if !matches.isEmpty {
@@ -184,6 +186,11 @@ struct LauncherList: View {
                                 switch row {
                                 case .header(let title):
                                     SectionHeader(title: title, isFirst: row.id == rows.first?.id)
+                                case .suggestionsHeader:
+                                    SectionHeader(
+                                        title: String(localized: "Suggestions"), isFirst: row.id == rows.first?.id,
+                                        configure: onConfigureSuggestions,
+                                        configureHelp: String(localized: "Show suggestions"))
                                 case .fallbackHeader(let title):
                                     SectionHeader(
                                         title: title, isFirst: row.id == rows.first?.id,

@@ -37,7 +37,7 @@ struct WindowManagementSettingsView: View {
             }
             .settingsEnabled(settings.windowManagementEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.windowManagement)
         .settingsEditorPanel(item: $editor) { request in
             WindowLayoutEditorPanel(request: request)

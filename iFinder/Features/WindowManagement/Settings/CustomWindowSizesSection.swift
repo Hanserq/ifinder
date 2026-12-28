@@ -52,6 +52,8 @@ private struct CustomWindowSizeRow: View {
 
             Button(action: onEdit) {
                 Image(systemName: "pencil")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Edit")
@@ -60,6 +62,8 @@ private struct CustomWindowSizeRow: View {
             Button(action: onDelete) {
                 Image(systemName: "trash")
                     .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete")

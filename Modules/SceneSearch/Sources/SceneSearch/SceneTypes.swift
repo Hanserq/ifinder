@@ -149,6 +149,22 @@ public struct SceneEngineConfiguration: Sendable, Equatable {
 
     public static let `default` = SceneEngineConfiguration()
 
+    /// Fast persistent budget matching 0.2.0 speed when EmbeddingGemma 2 Metal GPU runs:
+    /// 3s buckets capped at 240 frames at 512 px, skipping redundant Vision OCR/labels.
+    public static let persistentIndex = SceneEngineConfiguration(
+        sampleIntervalMS: 3_000, maxSamples: 240, maxFrameDimension: 512,
+        skipVisionAnalysis: true, skipDuplicateFrames: true, useFastDecoding: true)
+
+    /// Vision-only fallback when no multimodal embedding model is loaded.
+    public static let persistentVisionFallback = SceneEngineConfiguration(
+        sampleIntervalMS: 3_000, maxSamples: 240, maxFrameDimension: 768,
+        skipVisionAnalysis: false, skipDuplicateFrames: true, useFastDecoding: true)
+
+    /// High-precision preset for short clips (<= 30s) so title cards and brief UI cues stay searchable.
+    public static let persistentShortClip = SceneEngineConfiguration(
+        sampleIntervalMS: 1_000, maxSamples: 30, maxFrameDimension: 512,
+        skipVisionAnalysis: false, skipDuplicateFrames: true, useFastDecoding: true)
+
     public init(
         sampleIntervalMS: Int64 = 1_000,
         maxSamples: Int = 1_800,

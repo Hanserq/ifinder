@@ -8,6 +8,10 @@ struct CustomQuickActionEditRequest: Identifiable {
 struct CustomQuickActionEditorPanel: View {
     @Environment(\.settingsEditorDismiss) private var dismiss
     @Environment(AppCore.self) private var core
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
 
     private let existing: CustomQuickAction?
     @State private var name: String
@@ -92,7 +96,13 @@ struct CustomQuickActionEditorPanel: View {
     }
 
     private var iconField: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text("Icon")
                 .font(.callout.weight(.medium))
             Button {
@@ -103,9 +113,17 @@ struct CustomQuickActionEditorPanel: View {
                     Text(iconSymbol == nil ? "Automatic" : "Custom")
                         .lineLimit(1)
                     Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(Theme.Typography.disclosure)
+                        .foregroundStyle(Theme.Colors.textSecondary)
                 }
-                .frame(width: 120)
+                .padding(.horizontal, Theme.Spacing.lg)
+                .frame(width: 132, height: Theme.Size.dialogButtonHeight)
+                .background(style.controlFill, in: shape)
+                .overlay(shape.strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
+                .contentShape(shape)
             }
+            .buttonStyle(.plain)
             .popover(isPresented: $showingIconPicker, arrowEdge: .bottom) {
                 SymbolPicker(
                     selection: $iconSymbol, fallback: CustomQuickAction.sfSymbol,

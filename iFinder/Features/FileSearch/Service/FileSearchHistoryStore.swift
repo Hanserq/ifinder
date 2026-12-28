@@ -21,6 +21,17 @@ final class FileSearchHistoryStore {
 
     private let storageURL: URL
     private var entries: [Entry] = []
+    private var policy: FileSearchPolicy?
+
+    func restrict(to newPolicy: FileSearchPolicy?) {
+        policy = newPolicy
+        guard let newPolicy, !newPolicy.roots.isEmpty else { clear(); return }
+        let count = entries.count
+        entries.removeAll {
+            !newPolicy.allowsHistory(at: $0.path) || $0.excerpt != nil
+        }
+        if count != entries.count { save() }
+    }
 
     init(
         storageURL: URL = AppPaths.applicationSupport()
@@ -37,17 +48,16 @@ final class FileSearchHistoryStore {
     }
 
     func record(_ result: FileSearchResult, now: Date = Date()) {
+        // History only stores the file identity. Private snippets and query-specific matches
+        // must not survive in a second plain-text database.
+        guard policy?.allowsHistory(at: result.id) == true else { return }
         pruneExpired(now: now)
         entries.removeAll { $0.path == result.id }
         let entry = Entry(
             path: result.id,
             isDirectory: result.isDirectory,
             lastUsedAt: now,
-            startMS: result.moment?.isVideoMoment == true ? result.moment?.startMS : nil,
-            excerpt: result.moment?.excerpt,
-            source: result.moment?.source,
-            pageNumber: result.moment?.pageNumber,
-            lineNumber: result.moment?.lineNumber)
+            startMS: nil, excerpt: nil, source: nil, pageNumber: nil, lineNumber: nil)
         entries.insert(entry, at: 0)
         if entries.count > Self.maxEntries {
             entries = Array(entries.prefix(Self.maxEntries))
@@ -65,18 +75,11 @@ final class FileSearchHistoryStore {
         var results: [FileSearchResult] = []
         var kept: [Entry] = []
         for entry in entries {
-            guard fm.fileExists(atPath: entry.path) else { continue }
+            guard policy?.allowsHistory(at: entry.path) == true, fm.fileExists(atPath: entry.path),
+                fm.isReadableFile(atPath: entry.path), entry.excerpt == nil else { continue }
             kept.append(entry)
             let url = URL(filePath: entry.path, directoryHint: entry.isDirectory ? .isDirectory : .notDirectory)
-            var result = FileSearchResult(url: url, isDirectory: entry.isDirectory, homeDirectory: homeDirectory)
-            if let excerpt = entry.excerpt {
-                result.moment = FileSearchResult.Moment(
-                    startMS: entry.startMS ?? 0,
-                    excerpt: excerpt,
-                    source: entry.source,
-                    pageNumber: entry.pageNumber,
-                    lineNumber: entry.lineNumber)
-            }
+            let result = FileSearchResult(url: url, isDirectory: entry.isDirectory, homeDirectory: homeDirectory)
             if filter.accepts(result) {
                 results.append(result)
             }

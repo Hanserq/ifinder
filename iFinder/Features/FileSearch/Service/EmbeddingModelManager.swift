@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 enum EmbeddingModelID: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -6,10 +8,132 @@ enum EmbeddingModelID: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    /// Strict in-memory POSIX identity + metadata stamp captured from the verified descriptor.
+    /// Includes `ctime` so same-size tampering (even with a forged `mtime`) invalidates cache hits.
+    struct FileStamp: Equatable, Sendable {
+        let device: Int32
+        let inode: UInt64
+        let size: Int64
+        let mtimeSeconds: Int64
+        let mtimeNanos: Int64
+        let ctimeSeconds: Int64
+        let ctimeNanos: Int64
+
+        init(stat info: stat) {
+            self.device = info.st_dev
+            self.inode = info.st_ino
+            self.size = info.st_size
+            self.mtimeSeconds = Int64(info.st_mtimespec.tv_sec)
+            self.mtimeNanos = Int64(info.st_mtimespec.tv_nsec)
+            self.ctimeSeconds = Int64(info.st_ctimespec.tv_sec)
+            self.ctimeNanos = Int64(info.st_ctimespec.tv_nsec)
+        }
+
+        static func read(at url: URL) -> FileStamp? {
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return FileStamp(stat: info)
+        }
+    }
+
+    enum VerificationFailure: Error, Equatable, Sendable {
+        case missingFile(String)
+        case sizeMismatch(fileName: String, actual: Int64, expected: Int64)
+        case checksumMismatch(String)
+        case unreadable(String)
+    }
+
+    struct VerificationResult: Equatable, Sendable {
+        let stamp: FileStamp
+        let didHash: Bool
+    }
+
     struct FileSpec: Equatable, Sendable {
         let filename: String
         let url: URL
         let expectedBytes: Int64
+        let expectedSHA256: String
+
+        private static let hashBufferBytes = 256 * 1_024
+        private static let hexDigits = Array("0123456789abcdef".utf8)
+
+        /// Run off the UI thread. Verify downloaded bytes before replacing a working local copy.
+        @concurrent func matches(_ url: URL) async throws -> Bool {
+            do {
+                _ = try await verify(url, cachedStamp: nil)
+                return true
+            } catch is VerificationFailure {
+                return false
+            }
+        }
+
+        /// Streaming SHA-256 verification using a single reused 256 KiB buffer and `fstat`
+        /// on the opened descriptor (zero TOCTOU between size check and read).
+        /// Skips re-hashing ONLY when a warm in-memory `cachedStamp` matches every field.
+        @concurrent func verify(
+            _ url: URL,
+            cachedStamp: FileStamp? = nil
+        ) async throws -> VerificationResult {
+            try Task.checkCancellation()
+            let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else {
+                let code = errno
+                if code == ENOENT || code == ENOTDIR {
+                    throw VerificationFailure.missingFile(filename)
+                }
+                throw VerificationFailure.unreadable(filename)
+            }
+            defer { close(fd) }
+
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                throw VerificationFailure.unreadable(filename)
+            }
+            let stamp = FileStamp(stat: info)
+            guard stamp.size == expectedBytes else {
+                throw VerificationFailure.sizeMismatch(
+                    fileName: filename, actual: stamp.size, expected: expectedBytes)
+            }
+            if let cachedStamp, cachedStamp == stamp {
+                return VerificationResult(stamp: stamp, didHash: false)
+            }
+
+            let buffer = UnsafeMutableRawPointer.allocate(
+                byteCount: Self.hashBufferBytes, alignment: MemoryLayout<UInt64>.alignment)
+            defer { buffer.deallocate() }
+            var hash = SHA256()
+            var totalRead: Int64 = 0
+            while true {
+                try Task.checkCancellation()
+                let count = Darwin.read(fd, buffer, Self.hashBufferBytes)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw VerificationFailure.unreadable(filename)
+                }
+                if count == 0 { break }
+                totalRead &+= Int64(count)
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
+            }
+            guard totalRead == expectedBytes else {
+                throw VerificationFailure.sizeMismatch(
+                    fileName: filename, actual: totalRead, expected: expectedBytes)
+            }
+            let digest = hash.finalize()
+            guard Self.hexString(digest) == expectedSHA256 else {
+                throw VerificationFailure.checksumMismatch(filename)
+            }
+            return VerificationResult(stamp: stamp, didHash: true)
+        }
+
+        private static func hexString(_ digest: SHA256Digest) -> String {
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(64)
+            for byte in digest {
+                bytes.append(hexDigits[Int(byte >> 4)])
+                bytes.append(hexDigits[Int(byte & 0x0F)])
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
     }
 
     var displayName: String {
@@ -33,24 +157,27 @@ enum EmbeddingModelID: String, Codable, CaseIterable, Identifiable, Sendable {
                 FileSpec(
                     filename: "embeddinggemma-2-Q8_0.gguf",
                     url: URL(
-                        string: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf"
+                        string: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf"
                     )!,
-                    expectedBytes: 309_855_456),
+                    expectedBytes: 309_855_456,
+                    expectedSHA256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"),
                 FileSpec(
                     filename: "mmproj-embeddinggemma-2-Q8_0.gguf",
                     url: URL(
-                        string: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/mmproj-embeddinggemma-2-Q8_0.gguf"
+                        string: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/mmproj-embeddinggemma-2-Q8_0.gguf"
                     )!,
-                    expectedBytes: 554_821_056)
+                    expectedBytes: 554_821_056,
+                    expectedSHA256: "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8")
             ]
         case .embeddingGemma1:
             return [
                 FileSpec(
                     filename: "embeddinggemma-300M-Q8_0.gguf",
                     url: URL(
-                        string: "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf"
+                        string: "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/0f741b5a6585bd53aeb15cd1372c56f2a0f65e12/embeddinggemma-300M-Q8_0.gguf"
                     )!,
-                    expectedBytes: 333_590_944)
+                    expectedBytes: 333_590_944,
+                    expectedSHA256: "b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63")
             ]
         }
     }
@@ -65,6 +192,20 @@ enum EmbeddingModelID: String, Codable, CaseIterable, Identifiable, Sendable {
 @MainActor
 @Observable
 final class EmbeddingModelManager {
+    enum ModelError: LocalizedError, Equatable {
+        case checksumMismatch(String)
+        case httpStatus(statusCode: Int, fileName: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .checksumMismatch(let fileName):
+                "Downloaded file \"\(fileName)\" failed SHA-256 integrity verification and was discarded."
+            case .httpStatus(let code, let fileName):
+                "Server returned HTTP \(code) while downloading \"\(fileName)\"."
+            }
+        }
+    }
+
     struct Status: Codable, Equatable, Sendable {
         var installed: Set<EmbeddingModelID> = []
         var downloading: EmbeddingModelID?
@@ -113,7 +254,7 @@ final class EmbeddingModelManager {
                 guard let attrs = try? fm.attributesOfItem(atPath: path),
                     let size = attrs[.size] as? Int64
                 else { return false }
-                return size > 0
+                return size == spec.expectedBytes
             }
             if complete { found.insert(model) }
         }
@@ -144,9 +285,7 @@ final class EmbeddingModelManager {
                         self.status.currentFileName = spec.filename
                     }
                     let finalURL = targetDir.appending(path: spec.filename)
-                    if let existing = try? FileManager.default.attributesOfItem(atPath: finalURL.path)[.size]
-                        as? Int64, existing == spec.expectedBytes
-                    {
+                    if try await spec.matches(finalURL) {
                         completedBytes += spec.expectedBytes
                         let snapshot = completedBytes
                         await MainActor.run {
@@ -166,13 +305,18 @@ final class EmbeddingModelManager {
                             self.status.receivedBytes = baseBytes + fileWritten
                         }
                     }
-                    try Task.checkCancellation()
-                    let partURL = targetDir.appending(path: spec.filename + ".part")
                     let fm = FileManager.default
-                    if fm.fileExists(atPath: partURL.path) { try? fm.removeItem(at: partURL) }
-                    try fm.moveItem(at: tempURL, to: partURL)
-                    if fm.fileExists(atPath: finalURL.path) { try? fm.removeItem(at: finalURL) }
-                    try fm.moveItem(at: partURL, to: finalURL)
+                    defer { try? fm.removeItem(at: tempURL) }
+                    guard try await spec.matches(tempURL) else {
+                        throw ModelError.checksumMismatch(spec.filename)
+                    }
+                    try Task.checkCancellation()
+                    guard self.generation == ticket else { throw CancellationError() }
+                    if fm.fileExists(atPath: finalURL.path) {
+                        _ = try fm.replaceItemAt(finalURL, withItemAt: tempURL)
+                    } else {
+                        try fm.moveItem(at: tempURL, to: finalURL)
+                    }
                     completedBytes += spec.expectedBytes
                 }
 
@@ -200,6 +344,8 @@ final class EmbeddingModelManager {
                     guard self.generation == ticket else { return }
                     self.status.downloading = nil
                     self.status.currentFileName = nil
+                    self.status.receivedBytes = 0
+                    self.status.totalBytes = 0
                     self.status.lastError = "Download failed: \(error.localizedDescription)"
                     self.downloadTask = nil
                     self.refresh()
@@ -331,33 +477,47 @@ private final class ProgressDelegate: NSObject, URLSessionDownloadDelegate, @unc
         didFinishDownloadingTo location: URL
     ) {
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            finish(.failure(URLError(.badServerResponse)))
+            let fileName = downloadTask.originalRequest?.url?.lastPathComponent ?? "model file"
+            _ = finish(.failure(EmbeddingModelManager.ModelError.httpStatus(
+                statusCode: http.statusCode, fileName: fileName)))
             return
         }
-        // Copy before delegate returns because URLSession deletes `location` immediately afterward.
+        // Move before delegate returns because URLSession deletes `location` immediately afterward.
         let staged = FileManager.default.temporaryDirectory
             .appending(path: "ifinder-model-\(UUID().uuidString).download")
         do {
             try FileManager.default.moveItem(at: location, to: staged)
+            lock.lock()
             preservedTempURL = staged
-            finish(.success(staged))
+            lock.unlock()
+            if !finish(.success(staged)) {
+                try? FileManager.default.removeItem(at: staged)
+            }
         } catch {
-            finish(.failure(error))
+            _ = finish(.failure(error))
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         defer { session.finishTasksAndInvalidate() }
         guard let error else { return }
-        if let preservedTempURL { try? FileManager.default.removeItem(at: preservedTempURL) }
-        finish(.failure(error))
+        if finish(.failure(error)) {
+            lock.lock()
+            let staged = preservedTempURL
+            preservedTempURL = nil
+            lock.unlock()
+            if let staged { try? FileManager.default.removeItem(at: staged) }
+        }
     }
 
-    private func finish(_ result: Result<URL, Error>) {
+    @discardableResult
+    private func finish(_ result: Result<URL, Error>) -> Bool {
         lock.lock()
         let callback = completion
         completion = nil
+        if case .success = result { preservedTempURL = nil }
         lock.unlock()
         callback?(result)
+        return callback != nil
     }
 }

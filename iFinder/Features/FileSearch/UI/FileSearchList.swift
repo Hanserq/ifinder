@@ -124,7 +124,8 @@ struct FileSearchRow: View {
                 .truncationMode(.middle)
                 .layoutPriority(1)
             if let moment = result.moment {
-                Label(moment.badgeText, systemImage: moment.iconName)
+                Label(result.additionalMoments.isEmpty ? moment.badgeText :
+                    "\(moment.badgeText) +\(result.additionalMoments.count)", systemImage: moment.iconName)
                     .font(metrics.typography.rowTrailing.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize()

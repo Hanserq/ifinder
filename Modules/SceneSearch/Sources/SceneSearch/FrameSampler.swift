@@ -161,8 +161,8 @@ enum FrameSampler {
             return ok ? FrameFingerprint(bytes: buffer) : nil
         }
 
-        /// Returns true when the frame looks nearly frozen (mean diff < 3.5% and peak diff < 18%),
-        /// keeping cuts and small subjects entering a static background.
+        /// Returns true when the frame looks nearly frozen (mean diff < 4.5% and peak diff < 24%),
+        /// tolerating minor compression noise/cursor flicker while keeping cuts and new subjects.
         func isNearDuplicate(of previous: FrameFingerprint) -> Bool {
             var sumDiff = 0
             var maxDiff = 0
@@ -173,7 +173,7 @@ enum FrameSampler {
             }
             let meanDiff = Double(sumDiff) / Double(Self.count * 255)
             let peakDiff = Double(maxDiff) / 255.0
-            return meanDiff < 0.035 && peakDiff < 0.18
+            return meanDiff < 0.045 && peakDiff < 0.24
         }
     }
 
@@ -201,9 +201,9 @@ enum FrameSampler {
             throw SceneSearchError.invalidDuration("No sample intervals could be constructed.")
         }
 
-        // For short/medium clips (< 6s between samples), single-pass sequential decoding avoids GOP re-seeks.
-        // For long movies (>= 6s between samples), keyframe-tolerant seeking jumps straight to each window.
-        if configuration.useFastDecoding && plan.effectiveSampleIntervalMS < 6_000 {
+        // For short clips (< 3s between samples), single-pass sequential decoding avoids GOP re-seeks.
+        // For normal/long videos (>= 3s between samples), keyframe-tolerant seeking jumps straight to each window.
+        if configuration.useFastDecoding && plan.effectiveSampleIntervalMS < 3_000 {
             if let sequential = try await sampleFramesSequentially(
                 for: validated, plan: plan, configuration: configuration,
                 onProgress: onProgress, consumer: consumer)

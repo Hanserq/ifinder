@@ -12,6 +12,37 @@ extension HotKeysSuite {
     struct HotKeyDispatchTests {
         nonisolated static let includesShift = [false, true]
 
+        @Test func hyperRequiresBothKeyTransitionsAndModifierChanges() {
+            let flags: CGEventMask = 1 << CGEventType.flagsChanged.rawValue
+            let down: CGEventMask = 1 << CGEventType.keyDown.rawValue
+            let up: CGEventMask = 1 << CGEventType.keyUp.rawValue
+            #expect(!HyperKeyTap.receivesKeyboardEvents(flags))
+            #expect(!HyperKeyTap.receivesKeyboardEvents(flags | down))
+            #expect(!HyperKeyTap.receivesKeyboardEvents(flags | up))
+            #expect(!HyperKeyTap.receivesKeyboardEvents(down | up))
+            #expect(HyperKeyTap.receivesKeyboardEvents(flags | down | up))
+        }
+
+        @Test func hyperFileSearchAndSequentialPasteSurviveRelaunch() throws {
+            let scratch = try ScratchDefaults("hyper-commands")
+            let commands: [(CommandID, Int)] = [(.searchFiles, kVK_ANSI_F), (.pasteSequentially, kVK_ANSI_W)]
+            let (editor, _) = Self.manager(on: scratch.defaults)
+            for (command, key) in commands {
+                editor.setBinding(.combo(Self.hyper(key, includesShift: true)), for: .command(command))
+            }
+            let (manager, center) = Self.manager(on: scratch.defaults)
+            var received: [CommandID] = []
+            manager.onRunCommand = { received.append($0) }
+            Self.loadWithNoAuthoredItems(manager)
+            manager.activate()
+            for (command, key) in commands {
+                let entry = try #require(center.entries[HotKeyAction.command(command).defaultsKey])
+                #expect(entry.shortcut == Self.hyper(key, includesShift: true))
+                entry.tap()
+            }
+            #expect(received == [.searchFiles, .pasteSequentially])
+        }
+
         // MARK: Secure Input equivalents
 
         @Test(arguments: includesShift)

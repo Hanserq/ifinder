@@ -86,6 +86,7 @@ final class VideoSceneCatalog {
         guard records.contains(where: { !$0.text.isEmpty || !$0.labels.isEmpty }) else { throw Failure.empty }
         var base = file
         base.moment = nil
+        base.additionalMoments = []
         entries[file.id] = Entry(file: base, stamp: before, records: records)
     }
 
@@ -104,7 +105,8 @@ final class VideoSceneCatalog {
         var ranked: [(FileSearchResult, Double)] = []
         for entry in entries.values {
             guard ticket == revision, !Task.isCancelled else { return names }
-            guard let hit = try? await ranker.search(query, in: entry.records, limit: 1).first,
+            guard let hits = try? await ranker.search(query, in: entry.records, limit: 9),
+                let hit = hits.first,
                 await isCurrent(entry.file) else { continue }
             var result = entry.file
             let sample = entry.records.first { $0.startMS == hit.startMS }?.sampleMS
@@ -112,6 +114,11 @@ final class VideoSceneCatalog {
                 startMS: sample ?? hit.startMS,
                 excerpt: hit.excerpt,
                 source: String(localized: "Scene match"))
+            result.additionalMoments = hits.dropFirst().map { other in
+                FileSearchResult.Moment(
+                    startMS: entry.records.first { $0.startMS == other.startMS }?.sampleMS ?? other.startMS,
+                    excerpt: other.excerpt, source: String(localized: "Scene match"))
+            }.sorted { $0.startMS < $1.startMS }
             ranked.append((result, hit.score))
         }
         guard ticket == revision, !ranked.isEmpty else { return names }

@@ -18,6 +18,7 @@ struct AIConnectionEditorPanel: View {
     @State private var headers: [HeaderDraft]
     @FocusState private var focusedHeader: UUID?
     @State private var modelQuery = ""
+    @State private var hoveredModelID: String?
     @State private var discovery: ModelDiscoveryState = .waitingForKey
     @State private var discoveryRevision = 0
     @State private var error: String?
@@ -296,7 +297,7 @@ struct AIConnectionEditorPanel: View {
                     ForEach(matches) { model in
                         availableModelRow(model)
                             .overlay(alignment: .bottom) {
-                                if model.id != matches.last?.id { Divider() }
+                                if model.id != matches.last?.id { SettingsHairline() }
                             }
                     }
                 }
@@ -314,7 +315,8 @@ struct AIConnectionEditorPanel: View {
     }
 
     private func availableModelRow(_ model: AIModelDiscovery.Model) -> some View {
-        Button {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous)
+        return Button {
             addModel(model)
         } label: {
             HStack(spacing: Theme.Spacing.md) {
@@ -332,10 +334,15 @@ struct AIConnectionEditorPanel: View {
                 Image(systemName: "plus.circle")
                     .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, Theme.Spacing.sm)
             .frame(height: Self.modelRowHeight)
-            .contentShape(Rectangle())
+            .background(hoveredModelID == model.id ? Theme.Colors.rowHover : Color.clear, in: shape)
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .onHover { isHovering in
+            hoveredModelID = isHovering ? model.id : (hoveredModelID == model.id ? nil : hoveredModelID)
+        }
         .help(model.id)
         .accessibilityLabel("Add \(model.name)")
     }
@@ -361,7 +368,7 @@ struct AIConnectionEditorPanel: View {
                 Button {
                     removeModel(model)
                 } label: {
-                    Image(systemName: "minus.circle").foregroundStyle(.red)
+                    Image(systemName: "minus.circle").foregroundStyle(Theme.Colors.destructive)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Remove \(model)")

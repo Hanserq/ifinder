@@ -31,7 +31,7 @@ struct CloudSyncStatusLine: View {
                     "Waiting on this Mac: \(names.formatted(.list(type: .and)))",
                     systemImage: "exclamationmark.icloud"
                 )
-                .foregroundStyle(.orange)
+                .foregroundStyle(Theme.Colors.warning)
             }
         case .upToDate(let date):
             Label {
@@ -41,7 +41,7 @@ struct CloudSyncStatusLine: View {
                     Text("Up to date")
                 }
             } icon: {
-                Image(systemName: "checkmark.icloud.fill").foregroundStyle(.green)
+                Image(systemName: "checkmark.icloud.fill").foregroundStyle(Theme.Colors.success)
             }
             .foregroundStyle(.secondary)
         case .offline(let problem, _):
@@ -49,14 +49,14 @@ struct CloudSyncStatusLine: View {
                 Button("Retry", action: retry)
             } label: {
                 Label(problem.message, systemImage: "exclamationmark.icloud.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Theme.Colors.warning)
             }
         case .needsUpdate:
             Label(
                 "Another Mac uses a newer iFinder. Update this one to keep syncing.",
                 systemImage: "arrow.down.circle.fill"
             )
-            .foregroundStyle(.orange)
+            .foregroundStyle(Theme.Colors.warning)
         }
     }
 }

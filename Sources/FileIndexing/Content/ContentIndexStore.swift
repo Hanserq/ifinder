@@ -1,15 +1,39 @@
+import Accelerate
 import Foundation
 import SQLite3
 
 /// Local SQLite FTS5 + normalized Float32 vector store keyed by file identity, policy, and extractor version.
 /// Caller controls consent, scheduling, and lifecycle; no network calls or background downloads occur here.
 public actor ContentIndexStore {
-    public static let schemaVersion: Int32 = 1
+    public static let schemaVersion: Int32 = 2
     public static let defaultFileName = "content.sqlite"
 
+    private enum StatementKey: Hashable {
+        case metaGet
+        case metaSet
+        case needsIndexing
+        case findByInode
+        case findByInodeWithMeta
+        case dropCollidingPath
+        case updateFileByInode
+        case deleteFileByPath
+        case deleteFileByID
+        case insertFile
+        case deleteChunksByFile
+        case insertChunk
+        case deleteVectorsByFile
+        case insertVector
+        case hasVectors
+        case indexedPathsWithVectors
+        case searchFTS
+        case searchVectors
+        case statsGrouped
+    }
+
     private let databaseURL: URL
-    private let protectedPrefixes: [String]
+    nonisolated let protectedPrefixes: [String]
     private var db: OpaquePointer?
+    private var statements: [StatementKey: OpaquePointer] = [:]
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -22,10 +46,14 @@ public actor ContentIndexStore {
     }
 
     isolated deinit {
+        for stmt in statements.values { sqlite3_finalize(stmt) }
+        statements.removeAll()
         if let db { sqlite3_close(db) }
     }
 
     public func close() {
+        for stmt in statements.values { sqlite3_finalize(stmt) }
+        statements.removeAll()
         guard let db else { return }
         sqlite3_close(db)
         self.db = nil
@@ -79,13 +107,14 @@ public actor ContentIndexStore {
         extractorVersion: Int
     ) throws -> Bool {
         let db = try requireDB()
-        let sql = """
-            SELECT device, inode, byte_size, mtime_sec, mtime_nsec, policy_fingerprint,
-                   extractor_version, state
-            FROM files WHERE canonical_path = ?1;
-            """
-        let stmt = try Self.prepare(db, sql: sql)
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try cachedStatement(
+            db, key: .needsIndexing,
+            sql: """
+                SELECT device, inode, byte_size, mtime_sec, mtime_nsec, policy_fingerprint,
+                       extractor_version, state
+                FROM files WHERE canonical_path = ?1;
+                """)
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: path)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return true }
 
@@ -107,7 +136,8 @@ public actor ContentIndexStore {
             || storedVersion != extractorVersion
     }
 
-    /// Records file status without replacing existing chunks if the caller is marking a pending/failed state.
+    /// Starting a new extraction invalidates both old text and old vectors. Partial writes from
+    /// a previous run must never attach to a different revision of the same inode.
     public func recordState(
         path: String,
         identity: ContentFileIdentity?,
@@ -131,7 +161,7 @@ public actor ContentIndexStore {
                 state: state,
                 skipReason: skipReason,
                 failureReason: failureReason,
-                resetDerivedContent: state == .skipped || state == .failed)
+                resetDerivedContent: state != .indexed)
             _ = fileID
             try Self.exec(db, sql: "COMMIT;")
         } catch {
@@ -166,14 +196,15 @@ public actor ContentIndexStore {
                 resetDerivedContent: false)
             try deleteChunks(db: db, fileID: fileID)
 
-            let insertSQL = """
-                INSERT INTO chunks(
-                  file_id, source_kind, page_number, line_number, byte_offset, byte_length,
-                  start_ms, end_ms, sample_ms, text, excerpt
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);
-                """
-            let stmt = try Self.prepare(db, sql: insertSQL)
-            defer { sqlite3_finalize(stmt) }
+            let stmt = try cachedStatement(
+                db, key: .insertChunk,
+                sql: """
+                    INSERT INTO chunks(
+                      file_id, source_kind, page_number, line_number, byte_offset, byte_length,
+                      start_ms, end_ms, sample_ms, text, excerpt
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);
+                    """)
+            defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
             for chunk in chunks {
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
@@ -207,34 +238,40 @@ public actor ContentIndexStore {
         rootScope: String
     ) throws -> Bool {
         let db = try requireDB()
-        let findSQL = """
-            SELECT file_id, canonical_path, byte_size, mtime_sec, mtime_nsec, state
-            FROM files WHERE device = ?1 AND inode = ?2;
-            """
-        let stmt = try Self.prepare(db, sql: findSQL)
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int(stmt, 1, identity.device)
-        sqlite3_bind_int64(stmt, 2, Int64(bitPattern: identity.inode))
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return false }
-
-        let fileID = sqlite3_column_int64(stmt, 0)
-        let oldPath = Self.columnText(stmt, 1)
-        let size = sqlite3_column_int64(stmt, 2)
-        let sec = sqlite3_column_int64(stmt, 3)
-        let nsec = sqlite3_column_int64(stmt, 4)
-        let state = Self.columnText(stmt, 5)
-        guard oldPath != newPath,
-            size == identity.byteSize,
-            sec == identity.mtimeSeconds,
-            nsec == identity.mtimeNanos,
-            state == ContentItemState.indexed.rawValue
-        else { return false }
+        let stmt = try cachedStatement(
+            db, key: .findByInodeWithMeta,
+            sql: """
+                SELECT file_id, canonical_path, byte_size, mtime_sec, mtime_nsec, state
+                FROM files WHERE device = ?1 AND inode = ?2;
+                """)
+        let match: (fileID: Int64, oldPath: String?)? = {
+            defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
+            sqlite3_bind_int(stmt, 1, identity.device)
+            sqlite3_bind_int64(stmt, 2, Int64(bitPattern: identity.inode))
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            let fileID = sqlite3_column_int64(stmt, 0)
+            let oldPath = Self.columnText(stmt, 1)
+            let size = sqlite3_column_int64(stmt, 2)
+            let sec = sqlite3_column_int64(stmt, 3)
+            let nsec = sqlite3_column_int64(stmt, 4)
+            let state = Self.columnText(stmt, 5)
+            guard oldPath != newPath,
+                size == identity.byteSize,
+                sec == identity.mtimeSeconds,
+                nsec == identity.mtimeNanos,
+                state == ContentItemState.indexed.rawValue
+            else { return nil }
+            return (fileID, oldPath)
+        }()
+        guard let match else { return false }
+        let fileID = match.fileID
 
         try Self.exec(db, sql: "BEGIN IMMEDIATE;")
         do {
-            let clearPath = try Self.prepare(
-                db, sql: "DELETE FROM files WHERE canonical_path = ?1 AND file_id != ?2;")
-            defer { sqlite3_finalize(clearPath) }
+            let clearPath = try cachedStatement(
+                db, key: .dropCollidingPath,
+                sql: "DELETE FROM files WHERE canonical_path = ?1 AND file_id != ?2;")
+            defer { sqlite3_reset(clearPath); sqlite3_clear_bindings(clearPath) }
             Self.bindText(clearPath, index: 1, value: newPath)
             sqlite3_bind_int64(clearPath, 2, fileID)
             guard sqlite3_step(clearPath) == SQLITE_DONE else {
@@ -281,21 +318,17 @@ public actor ContentIndexStore {
                 skipReason: nil,
                 failureReason: nil,
                 resetDerivedContent: false)
-            let deleteStmt = try Self.prepare(db, sql: "DELETE FROM vectors WHERE file_id = ?1;")
-            defer { sqlite3_finalize(deleteStmt) }
-            sqlite3_bind_int64(deleteStmt, 1, fileID)
-            guard sqlite3_step(deleteStmt) == SQLITE_DONE else {
-                throw Self.lastError(db, context: "delete vectors")
-            }
+            try deleteVectors(db: db, fileID: fileID)
 
-            let insertSQL = """
-                INSERT INTO vectors(
-                  file_id, source_kind, model_revision, preprocessing_version, dimensions,
-                  start_ms, end_ms, sample_ms, vector
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);
-                """
-            let stmt = try Self.prepare(db, sql: insertSQL)
-            defer { sqlite3_finalize(stmt) }
+            let stmt = try cachedStatement(
+                db, key: .insertVector,
+                sql: """
+                    INSERT INTO vectors(
+                      file_id, source_kind, model_revision, preprocessing_version, dimensions,
+                      start_ms, end_ms, sample_ms, vector, page_number, line_number, excerpt
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);
+                    """)
+            defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
             for entry in embeddings {
                 guard let normalized = Self.normalize(entry.vector) else {
                     throw ContentIndexError.invalidVector
@@ -314,6 +347,9 @@ public actor ContentIndexStore {
                 _ = blob.withUnsafeBytes { raw in
                     sqlite3_bind_blob(stmt, 9, raw.baseAddress, Int32(raw.count), Self.transient)
                 }
+                Self.bindOptionalInt(stmt, index: 10, value: entry.location.pageNumber)
+                Self.bindOptionalInt(stmt, index: 11, value: entry.location.lineNumber)
+                Self.bindOptionalText(stmt, index: 12, value: entry.excerpt)
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw Self.lastError(db, context: "insert vector")
                 }
@@ -340,14 +376,37 @@ public actor ContentIndexStore {
         }
     }
 
+    public func hasVectors(
+        path: String, modelRevision: String, preprocessingVersion: Int
+    ) throws -> Bool {
+        let db = try requireDB()
+        let stmt = try cachedStatement(
+            db, key: .hasVectors,
+            sql: """
+                SELECT 1
+                FROM files f
+                JOIN vectors v ON v.file_id = f.file_id
+                WHERE f.canonical_path = ?1
+                  AND f.state = 'indexed'
+                  AND v.model_revision = ?2
+                  AND v.preprocessing_version = ?3
+                LIMIT 1;
+                """)
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
+        Self.bindText(stmt, index: 1, value: path)
+        Self.bindText(stmt, index: 2, value: modelRevision)
+        sqlite3_bind_int(stmt, 3, Int32(preprocessingVersion))
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
     /// Returns canonical paths of indexed files that already hold at least one vector for the
     /// specified model revision and preprocessing version.
     public func indexedPathsWithVectors(
         modelRevision: String, preprocessingVersion: Int
     ) throws -> Set<String> {
         let db = try requireDB()
-        let stmt = try Self.prepare(
-            db,
+        let stmt = try cachedStatement(
+            db, key: .indexedPathsWithVectors,
             sql: """
                 SELECT DISTINCT f.canonical_path
                 FROM vectors v
@@ -356,7 +415,7 @@ public actor ContentIndexStore {
                   AND v.preprocessing_version = ?2
                   AND f.state = 'indexed';
                 """)
-        defer { sqlite3_finalize(stmt) }
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: modelRevision)
         sqlite3_bind_int(stmt, 2, Int32(preprocessingVersion))
         var paths = Set<String>()
@@ -368,10 +427,37 @@ public actor ContentIndexStore {
         return paths
     }
 
+    /// Returns stored direct-child paths inside `folder` via a B-tree range scan on `canonical_path`.
+    public func indexedPaths(inFolder folder: String) throws -> [String] {
+        guard !folder.isEmpty else { return [] }
+        let db = try requireDB()
+        let normalized = folder == "/" ? "/" : folder.hasSuffix("/") ? String(folder.dropLast()) : folder
+        let slashPrefix = normalized == "/" ? "/" : normalized + "/"
+        // '/' is ASCII 0x2F and '0' is 0x30, so [slashPrefix, upperBound) matches all descendants via index.
+        let upperBound = normalized == "/" ? "0" : normalized + "0"
+        let stmt = try Self.prepare(
+            db,
+            sql: "SELECT canonical_path FROM files WHERE canonical_path >= ?1 AND canonical_path < ?2;")
+        defer { sqlite3_finalize(stmt) }
+        Self.bindText(stmt, index: 1, value: slashPrefix)
+        Self.bindText(stmt, index: 2, value: upperBound)
+        var results: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let path = Self.columnText(stmt, 0) else { continue }
+            let remainder = path.dropFirst(slashPrefix.count)
+            if !remainder.isEmpty && !remainder.contains("/") {
+                results.append(path)
+            }
+        }
+        return results
+    }
+
     public func purgeFile(at path: String) throws {
         let db = try requireDB()
-        let stmt = try Self.prepare(db, sql: "DELETE FROM files WHERE canonical_path = ?1;")
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try cachedStatement(
+            db, key: .deleteFileByPath,
+            sql: "DELETE FROM files WHERE canonical_path = ?1;")
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: path)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw Self.lastError(db, context: "purge file")
@@ -379,16 +465,22 @@ public actor ContentIndexStore {
     }
 
     public func purgePathPrefix(_ prefix: String) throws {
+        guard !prefix.isEmpty else { return }
         let db = try requireDB()
         let normalized = prefix == "/" ? "/" : prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
         let slashPrefix = normalized == "/" ? "/" : normalized + "/"
+        // '/' is ASCII 0x2F and '0' is 0x30, enabling a UNIQUE-index range delete instead of a full scan.
+        let upperBound = normalized == "/" ? "0" : normalized + "0"
         let stmt = try Self.prepare(
             db,
-            sql: "DELETE FROM files WHERE canonical_path = ?1 OR substr(canonical_path, 1, ?2) = ?3;")
+            sql: """
+                DELETE FROM files
+                WHERE canonical_path = ?1 OR (canonical_path >= ?2 AND canonical_path < ?3);
+                """)
         defer { sqlite3_finalize(stmt) }
         Self.bindText(stmt, index: 1, value: normalized)
-        sqlite3_bind_int(stmt, 2, Int32(slashPrefix.count))
-        Self.bindText(stmt, index: 3, value: slashPrefix)
+        Self.bindText(stmt, index: 2, value: slashPrefix)
+        Self.bindText(stmt, index: 3, value: upperBound)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw Self.lastError(db, context: "purge prefix")
         }
@@ -398,8 +490,9 @@ public actor ContentIndexStore {
     @discardableResult
     public func purgeOutOfPolicy(_ policy: FileSearchPolicy) throws -> Int {
         let db = try requireDB()
-        let stmt = try Self.prepare(db, sql: "SELECT file_id, canonical_path FROM files;")
+        let stmt = try Self.prepare(db, sql: "SELECT file_id, canonical_path, extractor_version FROM files;")
         defer { sqlite3_finalize(stmt) }
+        let roots = Self.canonicalRoots(of: policy)
         var toDelete: [Int64] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = sqlite3_column_int64(stmt, 0)
@@ -407,27 +500,14 @@ public actor ContentIndexStore {
                 toDelete.append(id)
                 continue
             }
-            if !allows(path: path, policy: policy) {
+            if Int(sqlite3_column_int(stmt, 2)) != ContentExtractor.version
+                || !allows(path: path, policy: policy, roots: roots)
+            {
                 toDelete.append(id)
             }
         }
         guard !toDelete.isEmpty else { return 0 }
-        try Self.exec(db, sql: "BEGIN IMMEDIATE;")
-        do {
-            let deleteStmt = try Self.prepare(db, sql: "DELETE FROM files WHERE file_id = ?1;")
-            defer { sqlite3_finalize(deleteStmt) }
-            for id in toDelete {
-                sqlite3_reset(deleteStmt)
-                sqlite3_bind_int64(deleteStmt, 1, id)
-                guard sqlite3_step(deleteStmt) == SQLITE_DONE else {
-                    throw Self.lastError(db, context: "purge out of policy")
-                }
-            }
-            try Self.exec(db, sql: "COMMIT;")
-        } catch {
-            try? Self.exec(db, sql: "ROLLBACK;")
-            throw error
-        }
+        try deleteFiles(db: db, ids: toDelete)
         return toDelete.count
     }
 
@@ -435,52 +515,66 @@ public actor ContentIndexStore {
     public func search(
         query: String,
         policy: FileSearchPolicy,
-        limit: Int = 20
+        limit: Int = 20,
+        momentsPerVideo: Int = 1,
+        kinds: Set<ContentSourceKind>? = nil
     ) throws -> [ContentSearchHit] {
         guard limit > 0, !policy.roots.isEmpty, let ftsQuery = Self.makeFTSQuery(query) else { return [] }
         let db = try requireDB()
-        let sql = """
-            SELECT f.file_id, f.canonical_path, f.device, f.inode, f.byte_size, f.mtime_sec, f.mtime_nsec,
-                   c.source_kind, c.excerpt, c.page_number, c.line_number, c.byte_offset, c.byte_length,
-                   c.start_ms, c.end_ms, c.sample_ms, bm25(chunks_fts) AS rank
-            FROM chunks_fts
-            JOIN chunks c ON c.chunk_id = chunks_fts.rowid
-            JOIN files f ON f.file_id = c.file_id
-            WHERE chunks_fts MATCH ?1 AND f.state = 'indexed'
-            ORDER BY rank ASC, f.canonical_path ASC
-            LIMIT ?2;
-            """
-        let stmt = try Self.prepare(db, sql: sql)
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try cachedStatement(
+            db, key: .searchFTS,
+            sql: """
+                SELECT f.file_id, f.canonical_path, f.device, f.inode, f.byte_size, f.mtime_sec, f.mtime_nsec,
+                       c.source_kind, c.excerpt, c.page_number, c.line_number, c.byte_offset, c.byte_length,
+                       c.start_ms, c.end_ms, c.sample_ms, bm25(chunks_fts) AS rank
+                FROM chunks_fts
+                JOIN chunks c ON c.chunk_id = chunks_fts.rowid
+                JOIN files f ON f.file_id = c.file_id
+                WHERE chunks_fts MATCH ?1 AND f.state = 'indexed'
+                ORDER BY rank ASC, f.canonical_path ASC, c.sample_ms ASC, c.chunk_id ASC
+                LIMIT ?2;
+                """)
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: ftsQuery)
         // Fetch extra rows so deduplication and stale-file filtering can still fill `limit`.
-        sqlite3_bind_int(stmt, 2, Int32(min(500, limit * 8)))
+        sqlite3_bind_int(stmt, 2, Int32(min(500, limit) * min(64, max(8, momentsPerVideo))))
 
-        var hits: [ContentSearchHit] = []
-        var seenFiles = Set<String>()
-        var staleFileIDs: [Int64] = []
+        let roots = Self.canonicalRoots(of: policy)
+        var matches = Matches(momentsPerVideo: momentsPerVideo)
+        var staleFileIDs: Set<Int64> = []
+        var validated: [Int64: (identity: ContentFileIdentity, fileName: String)] = [:]
 
         while sqlite3_step(stmt) == SQLITE_ROW {
+            try Task.checkCancellation()
             let fileID = sqlite3_column_int64(stmt, 0)
+            guard !staleFileIDs.contains(fileID) else { continue }
             guard let path = Self.columnText(stmt, 1) else { continue }
-            guard allows(path: path, policy: policy) else {
-                staleFileIDs.append(fileID)
-                continue
-            }
-            if seenFiles.contains(path) { continue }
-            let expected = ContentFileIdentity(
-                device: Int32(sqlite3_column_int(stmt, 2)),
-                inode: UInt64(bitPattern: sqlite3_column_int64(stmt, 3)),
-                byteSize: sqlite3_column_int64(stmt, 4),
-                mtimeSeconds: sqlite3_column_int64(stmt, 5),
-                mtimeNanos: sqlite3_column_int64(stmt, 6))
-            let url = URL(filePath: path, directoryHint: .notDirectory)
-            guard let live = ContentFileIdentity.read(at: url), live == expected else {
-                staleFileIDs.append(fileID)
-                continue
-            }
-            seenFiles.insert(path)
+            if matches.isFull(path) { continue }
             let kind = Self.columnText(stmt, 7).flatMap(ContentSourceKind.init(rawValue:)) ?? .text
+            if let kinds, !kinds.contains(kind) { continue }
+            let verified: (identity: ContentFileIdentity, fileName: String)
+            if let cached = validated[fileID] {
+                verified = cached
+            } else {
+                guard allows(path: path, policy: policy, roots: roots) else {
+                    staleFileIDs.insert(fileID)
+                    continue
+                }
+                let expected = ContentFileIdentity(
+                    device: Int32(sqlite3_column_int(stmt, 2)),
+                    inode: UInt64(bitPattern: sqlite3_column_int64(stmt, 3)),
+                    byteSize: sqlite3_column_int64(stmt, 4),
+                    mtimeSeconds: sqlite3_column_int64(stmt, 5),
+                    mtimeNanos: sqlite3_column_int64(stmt, 6))
+                let url = URL(filePath: path, directoryHint: .notDirectory)
+                guard let live = ContentFileIdentity.read(at: url), live == expected else {
+                    staleFileIDs.insert(fileID)
+                    continue
+                }
+                let entry = (live, url.lastPathComponent)
+                validated[fileID] = entry
+                verified = entry
+            }
             let excerpt = Self.columnText(stmt, 8) ?? ""
             let location = ContentMatchLocation(
                 pageNumber: Self.columnOptionalInt(stmt, 9),
@@ -493,22 +587,22 @@ public actor ContentIndexStore {
             // SQLite bm25() is lower-is-better (often negative). Map monotonically into (0, 1].
             let bm25 = sqlite3_column_double(stmt, 16)
             let score = 1.0 / (1.0 + exp(bm25))
-            hits.append(
+            matches.add(
                 ContentSearchHit(
                     filePath: path,
-                    fileName: url.lastPathComponent,
+                    fileName: verified.fileName,
                     sourceKind: kind,
                     excerpt: excerpt,
                     score: min(1.0, max(0.0, score)),
                     location: location,
-                    identity: live))
-            if hits.count >= limit { break }
+                    identity: verified.identity))
+            if momentsPerVideo <= 1, matches.files.count >= limit { break }
         }
 
         if !staleFileIDs.isEmpty {
-            try? deleteFiles(db: db, ids: staleFileIDs)
+            try? deleteFiles(db: db, ids: Array(staleFileIDs))
         }
-        return hits
+        return matches.results(limit: limit)
     }
 
     /// Searches stored normalized visual/text vectors across files for a single query vector.
@@ -519,82 +613,149 @@ public actor ContentIndexStore {
         preprocessingVersion: Int,
         policy: FileSearchPolicy,
         minimumScore: Double = 0.25,
-        limit: Int = 20
+        limit: Int = 20,
+        momentsPerVideo: Int = 1,
+        kinds: Set<ContentSourceKind>? = nil
     ) throws -> [ContentSearchHit] {
         guard limit > 0, !policy.roots.isEmpty, let normalizedQuery = Self.normalize(queryVector) else {
             return []
         }
         let db = try requireDB()
-        let sql = """
-            SELECT f.file_id, f.canonical_path, f.device, f.inode, f.byte_size, f.mtime_sec, f.mtime_nsec,
-                   v.source_kind, v.start_ms, v.end_ms, v.sample_ms, v.vector
-            FROM vectors v
-            JOIN files f ON f.file_id = v.file_id
-            WHERE v.model_revision = ?1
-              AND v.preprocessing_version = ?2
-              AND v.dimensions = ?3
-              AND f.state = 'indexed';
-            """
-        let stmt = try Self.prepare(db, sql: sql)
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try cachedStatement(
+            db, key: .searchVectors,
+            sql: """
+                SELECT f.file_id, f.canonical_path, f.device, f.inode, f.byte_size, f.mtime_sec, f.mtime_nsec,
+                       v.source_kind, v.start_ms, v.end_ms, v.sample_ms, v.vector, v.page_number, v.line_number, v.excerpt
+                FROM vectors v
+                JOIN files f ON f.file_id = v.file_id
+                WHERE v.model_revision = ?1
+                  AND v.preprocessing_version = ?2
+                  AND v.dimensions = ?3
+                  AND f.state = 'indexed';
+                """)
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: modelRevision)
         sqlite3_bind_int(stmt, 2, Int32(preprocessingVersion))
         sqlite3_bind_int(stmt, 3, Int32(normalizedQuery.count))
 
-        var bestByFile: [String: (ContentSearchHit, Double)] = [:]
-        var staleFileIDs: [Int64] = []
+        let roots = Self.canonicalRoots(of: policy)
+        var matches = Matches(momentsPerVideo: momentsPerVideo)
+        var staleFileIDs: Set<Int64> = []
+        var validated: [Int64: (identity: ContentFileIdentity, fileName: String)] = [:]
 
         while sqlite3_step(stmt) == SQLITE_ROW {
+            try Task.checkCancellation()
             let fileID = sqlite3_column_int64(stmt, 0)
-            guard let path = Self.columnText(stmt, 1) else { continue }
-            guard allows(path: path, policy: policy) else {
-                staleFileIDs.append(fileID)
-                continue
-            }
+            guard !staleFileIDs.contains(fileID) else { continue }
             guard let rawPtr = sqlite3_column_blob(stmt, 11) else { continue }
             let byteCount = Int(sqlite3_column_bytes(stmt, 11))
             guard byteCount == normalizedQuery.count * MemoryLayout<Float>.size else { continue }
             let score = Self.dotNormalizedFloat32(query: normalizedQuery, rawBytes: rawPtr)
             guard score.isFinite, score >= minimumScore else { continue }
-            if let existing = bestByFile[path], existing.1 >= score { continue }
-
-            let expected = ContentFileIdentity(
-                device: Int32(sqlite3_column_int(stmt, 2)),
-                inode: UInt64(bitPattern: sqlite3_column_int64(stmt, 3)),
-                byteSize: sqlite3_column_int64(stmt, 4),
-                mtimeSeconds: sqlite3_column_int64(stmt, 5),
-                mtimeNanos: sqlite3_column_int64(stmt, 6))
-            let url = URL(filePath: path, directoryHint: .notDirectory)
-            guard let live = ContentFileIdentity.read(at: url), live == expected else {
-                staleFileIDs.append(fileID)
-                continue
-            }
+            guard let path = Self.columnText(stmt, 1) else { continue }
             let kind = Self.columnText(stmt, 7).flatMap(ContentSourceKind.init(rawValue:)) ?? .videoSemantic
+            if let kinds, !kinds.contains(kind) { continue }
+            if momentsPerVideo <= 1, let current = matches.files[path]?.first, current.hit.score >= score { continue }
+
+            let verified: (identity: ContentFileIdentity, fileName: String)
+            if let cached = validated[fileID] {
+                verified = cached
+            } else {
+                let expected = ContentFileIdentity(
+                    device: Int32(sqlite3_column_int(stmt, 2)),
+                    inode: UInt64(bitPattern: sqlite3_column_int64(stmt, 3)),
+                    byteSize: sqlite3_column_int64(stmt, 4),
+                    mtimeSeconds: sqlite3_column_int64(stmt, 5),
+                    mtimeNanos: sqlite3_column_int64(stmt, 6))
+                let url = URL(filePath: path, directoryHint: .notDirectory)
+                guard allows(path: path, policy: policy, roots: roots),
+                    ContentFileIdentity.read(at: url) == expected else {
+                    staleFileIDs.insert(fileID)
+                    continue
+                }
+                let entry = (expected, url.lastPathComponent)
+                validated[fileID] = entry
+                verified = entry
+            }
             let location = ContentMatchLocation(
+                pageNumber: Self.columnOptionalInt(stmt, 12),
+                lineNumber: Self.columnOptionalInt(stmt, 13),
                 startMS: Self.columnOptionalInt64(stmt, 8),
                 endMS: Self.columnOptionalInt64(stmt, 9),
                 sampleMS: Self.columnOptionalInt64(stmt, 10))
             let clampedScore = min(1.0, max(0.0, score))
             let percent = Int((clampedScore * 100).rounded())
-            let excerpt = kind == .videoSemantic ? "\(kind.displayLabel) · \(percent)%" : kind.displayLabel
+            let excerpt = Self.columnText(stmt, 14) ?? "\(kind.displayLabel) · \(percent)%"
             let hit = ContentSearchHit(
                 filePath: path,
-                fileName: url.lastPathComponent,
+                fileName: verified.fileName,
                 sourceKind: kind,
                 excerpt: excerpt,
                 score: clampedScore,
                 location: location,
-                identity: live)
-            bestByFile[path] = (hit, score)
+                identity: verified.identity)
+            matches.add(hit)
         }
 
         if !staleFileIDs.isEmpty {
-            try? deleteFiles(db: db, ids: staleFileIDs)
+            try? deleteFiles(db: db, ids: Array(staleFileIDs))
         }
-        return bestByFile.values
-            .sorted { $0.1 == $1.1 ? $0.0.filePath < $1.0.filePath : $0.1 > $1.1 }
-            .prefix(limit)
-            .map(\.0)
+        return matches.results(limit: limit)
+    }
+
+    /// Rank files once and retain the best decoded frame for each disjoint matching time
+    /// interval. The default API still emits one row per file. Additional moments follow it.
+    private struct Matches {
+        struct Interval {
+            var hit: ContentSearchHit
+            var start: Int64
+            var end: Int64
+        }
+
+        let momentsPerVideo: Int
+        var files: [String: [Interval]] = [:]
+
+        func isFull(_ path: String) -> Bool {
+            guard let group = files[path], let best = group.first else { return false }
+            return best.hit.location.startMS == nil || group.count >= max(1, momentsPerVideo)
+        }
+
+        mutating func add(_ hit: ContentSearchHit) {
+            let path = hit.filePath
+            var entries = files[path] ?? []
+            let loc = hit.location
+            let bound = loc.startMS == nil ? 1 : max(1, momentsPerVideo)
+            var entry = Interval(hit: hit, start: loc.startMS ?? 0, end: loc.endMS ?? loc.startMS ?? 0)
+            // Group neighboring samples of a continuous scene, including identical timestamps
+            // from the OCR and label portions of the same frame.
+            if bound > 1 {
+                for index in entries.indices.reversed() {
+                    let existing = entries[index]
+                    if existing.start > entry.end || existing.end < entry.start { continue }
+                    if Self.better(existing.hit, entry.hit) { entry.hit = existing.hit }
+                    entry.start = min(entry.start, existing.start)
+                    entry.end = max(entry.end, existing.end)
+                    entries.remove(at: index)
+                }
+            }
+            let offset = entries.firstIndex { Self.better(entry.hit, $0.hit) } ?? entries.count
+            if offset < bound { entries.insert(entry, at: offset) }
+            if entries.count > bound { entries.removeLast() }
+            files[path] = entries
+        }
+
+        static func better(_ lhs: ContentSearchHit, _ rhs: ContentSearchHit) -> Bool {
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.filePath != rhs.filePath { return lhs.filePath < rhs.filePath }
+            return (lhs.location.preferredVideoMS ?? 0) < (rhs.location.preferredVideoMS ?? 0)
+        }
+
+        func results(limit: Int) -> [ContentSearchHit] {
+            files.values.compactMap { $0.first?.hit }
+                .sorted(by: Self.better)
+                .prefix(limit)
+                .flatMap { (files[$0.filePath] ?? []).map(\.hit) }
+        }
     }
 
     /// Privacy-safe aggregate metrics; never includes extracted text or file contents.
@@ -607,25 +768,32 @@ public actor ContentIndexStore {
         var reasons: [ContentSkipReason: Int] = [:]
         var folderBytes: [String: Int64] = [:]
 
-        let fileStmt = try Self.prepare(
-            db, sql: "SELECT state, skip_reason, root_scope, byte_size FROM files;")
-        defer { sqlite3_finalize(fileStmt) }
+        let fileStmt = try cachedStatement(
+            db, key: .statsGrouped,
+            sql: """
+                SELECT state, skip_reason, root_scope, COUNT(*),
+                       SUM(CASE WHEN byte_size > 0 THEN byte_size ELSE 0 END)
+                FROM files
+                GROUP BY state, skip_reason, root_scope;
+                """)
+        defer { sqlite3_reset(fileStmt); sqlite3_clear_bindings(fileStmt) }
         while sqlite3_step(fileStmt) == SQLITE_ROW {
             let state = Self.columnText(fileStmt, 0) ?? ""
             let reason = Self.columnText(fileStmt, 1).flatMap(ContentSkipReason.init(rawValue:))
             let scope = Self.columnText(fileStmt, 2) ?? ""
-            let size = sqlite3_column_int64(fileStmt, 3)
+            let count = Int(sqlite3_column_int64(fileStmt, 3))
+            let bytes = sqlite3_column_int64(fileStmt, 4)
             switch ContentItemState(rawValue: state) {
             case .indexed:
-                indexed += 1
-                folderBytes[scope, default: 0] += max(0, size)
+                indexed += count
+                folderBytes[scope, default: 0] += max(0, bytes)
             case .pending:
-                pending += 1
+                pending += count
             case .skipped:
-                skipped += 1
-                if let reason { reasons[reason, default: 0] += 1 }
+                skipped += count
+                if let reason { reasons[reason, default: 0] += count }
             case .failed:
-                failed += 1
+                failed += count
             case nil:
                 break
             }
@@ -649,12 +817,15 @@ public actor ContentIndexStore {
 
     // MARK: - Policy & Helpers
 
-    private func allows(path: String, policy: FileSearchPolicy) -> Bool {
-        if protectedPrefixes.contains(where: { FileSearchScope.contains($0, path) }) {
+    func isAllowed(path: String, policy: FileSearchPolicy) -> Bool {
+        allows(path: path, policy: policy, roots: Self.canonicalRoots(of: policy))
+    }
+
+    private func allows(path: String, policy: FileSearchPolicy, roots: [String]) -> Bool {
+        if ContentExtractor.isProtected(path, prefixes: protectedPrefixes) || ContentExtractor.isPackagePath(path) {
             return false
         }
-        let resolvedRoots = Self.canonicalRoots(of: policy)
-        guard let root = resolvedRoots.first(where: { FileSearchScope.contains($0, path) }) else {
+        guard let root = roots.first(where: { FileSearchScope.contains($0, path) }) else {
             return false
         }
         let relative = path.dropFirst(root == "/" ? 1 : root.count)
@@ -673,7 +844,7 @@ public actor ContentIndexStore {
         return true
     }
 
-    private static func canonicalRoots(of policy: FileSearchPolicy) -> [String] {
+    static func canonicalRoots(of policy: FileSearchPolicy) -> [String] {
         policy.roots.map { root in
             guard let resolved = realpath(root, nil) else { return root }
             defer { free(resolved) }
@@ -686,10 +857,21 @@ public actor ContentIndexStore {
         return db
     }
 
+    private func cachedStatement(_ db: OpaquePointer, key: StatementKey, sql: String) throws -> OpaquePointer {
+        if let existing = statements[key] {
+            sqlite3_reset(existing)
+            sqlite3_clear_bindings(existing)
+            return existing
+        }
+        let prepared = try Self.prepare(db, sql: sql)
+        statements[key] = prepared
+        return prepared
+    }
+
     private func metaValue(for key: String) throws -> String? {
         let db = try requireDB()
-        let stmt = try Self.prepare(db, sql: "SELECT value FROM meta WHERE key = ?1;")
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try cachedStatement(db, key: .metaGet, sql: "SELECT value FROM meta WHERE key = ?1;")
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: key)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         return Self.columnText(stmt, 0)
@@ -697,13 +879,13 @@ public actor ContentIndexStore {
 
     private func setMetaValue(_ value: String, for key: String) throws {
         let db = try requireDB()
-        let stmt = try Self.prepare(
-            db,
+        let stmt = try cachedStatement(
+            db, key: .metaSet,
             sql: """
                 INSERT INTO meta(key, value) VALUES (?1, ?2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
                 """)
-        defer { sqlite3_finalize(stmt) }
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         Self.bindText(stmt, index: 1, value: key)
         Self.bindText(stmt, index: 2, value: value)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -731,26 +913,36 @@ public actor ContentIndexStore {
         let now = Date().timeIntervalSince1970
 
         if let identity {
-            let existingByInode = try Self.prepare(
-                db, sql: "SELECT file_id, canonical_path FROM files WHERE device = ?1 AND inode = ?2;")
-            defer { sqlite3_finalize(existingByInode) }
-            sqlite3_bind_int(existingByInode, 1, identity.device)
-            sqlite3_bind_int64(existingByInode, 2, Int64(bitPattern: identity.inode))
-            if sqlite3_step(existingByInode) == SQLITE_ROW {
+            let existingByInode = try cachedStatement(
+                db, key: .findByInode,
+                sql: "SELECT file_id, canonical_path, byte_size, mtime_sec, mtime_nsec FROM files WHERE device = ?1 AND inode = ?2;")
+            let existing: (id: Int64, oldPath: String?, identityChanged: Bool)? = {
+                defer { sqlite3_reset(existingByInode); sqlite3_clear_bindings(existingByInode) }
+                sqlite3_bind_int(existingByInode, 1, identity.device)
+                sqlite3_bind_int64(existingByInode, 2, Int64(bitPattern: identity.inode))
+                guard sqlite3_step(existingByInode) == SQLITE_ROW else { return nil }
                 let id = sqlite3_column_int64(existingByInode, 0)
                 let oldPath = Self.columnText(existingByInode, 1)
-                if oldPath != path {
-                    let dropTarget = try Self.prepare(
-                        db, sql: "DELETE FROM files WHERE canonical_path = ?1 AND file_id != ?2;")
-                    defer { sqlite3_finalize(dropTarget) }
+                let changed = sqlite3_column_int64(existingByInode, 2) != byteSize
+                    || sqlite3_column_int64(existingByInode, 3) != sec
+                    || sqlite3_column_int64(existingByInode, 4) != nsec
+                return (id, oldPath, changed)
+            }()
+            if let existing {
+                let id = existing.id
+                if existing.oldPath != path {
+                    let dropTarget = try cachedStatement(
+                        db, key: .dropCollidingPath,
+                        sql: "DELETE FROM files WHERE canonical_path = ?1 AND file_id != ?2;")
+                    defer { sqlite3_reset(dropTarget); sqlite3_clear_bindings(dropTarget) }
                     Self.bindText(dropTarget, index: 1, value: path)
                     sqlite3_bind_int64(dropTarget, 2, id)
                     guard sqlite3_step(dropTarget) == SQLITE_DONE else {
                         throw Self.lastError(db, context: "drop colliding path")
                     }
                 }
-                let update = try Self.prepare(
-                    db,
+                let update = try cachedStatement(
+                    db, key: .updateFileByInode,
                     sql: """
                         UPDATE files SET canonical_path = ?1, byte_size = ?2, mtime_sec = ?3,
                           mtime_nsec = ?4, policy_fingerprint = ?5, extractor_version = ?6,
@@ -758,7 +950,7 @@ public actor ContentIndexStore {
                           indexed_at = ?11
                         WHERE file_id = ?12;
                         """)
-                defer { sqlite3_finalize(update) }
+                defer { sqlite3_reset(update); sqlite3_clear_bindings(update) }
                 Self.bindText(update, index: 1, value: path)
                 sqlite3_bind_int64(update, 2, byteSize)
                 sqlite3_bind_int64(update, 3, sec)
@@ -774,29 +966,27 @@ public actor ContentIndexStore {
                 guard sqlite3_step(update) == SQLITE_DONE else {
                     throw Self.lastError(db, context: "update file by inode")
                 }
-                if resetDerivedContent {
+                if resetDerivedContent || existing.identityChanged {
                     try deleteChunks(db: db, fileID: id)
-                    let delVec = try Self.prepare(db, sql: "DELETE FROM vectors WHERE file_id = ?1;")
-                    defer { sqlite3_finalize(delVec) }
-                    sqlite3_bind_int64(delVec, 1, id)
-                    guard sqlite3_step(delVec) == SQLITE_DONE else {
-                        throw Self.lastError(db, context: "reset vectors")
-                    }
+                    try deleteVectors(db: db, fileID: id)
                 }
                 return id
             }
         }
 
         // Different inode or no identity: delete any previous row at this path so cascade clears stale chunks.
-        let removeOld = try Self.prepare(db, sql: "DELETE FROM files WHERE canonical_path = ?1;")
-        defer { sqlite3_finalize(removeOld) }
-        Self.bindText(removeOld, index: 1, value: path)
-        guard sqlite3_step(removeOld) == SQLITE_DONE else {
-            throw Self.lastError(db, context: "delete overwritten path")
+        let removeOld = try cachedStatement(
+            db, key: .deleteFileByPath, sql: "DELETE FROM files WHERE canonical_path = ?1;")
+        do {
+            defer { sqlite3_reset(removeOld); sqlite3_clear_bindings(removeOld) }
+            Self.bindText(removeOld, index: 1, value: path)
+            guard sqlite3_step(removeOld) == SQLITE_DONE else {
+                throw Self.lastError(db, context: "delete overwritten path")
+            }
         }
 
-        let insert = try Self.prepare(
-            db,
+        let insert = try cachedStatement(
+            db, key: .insertFile,
             sql: """
                 INSERT INTO files(
                   device, inode, canonical_path, byte_size, mtime_sec, mtime_nsec,
@@ -804,7 +994,7 @@ public actor ContentIndexStore {
                   root_scope, indexed_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);
                 """)
-        defer { sqlite3_finalize(insert) }
+        defer { sqlite3_reset(insert); sqlite3_clear_bindings(insert) }
         sqlite3_bind_int(insert, 1, device)
         sqlite3_bind_int64(insert, 2, Int64(bitPattern: inode))
         Self.bindText(insert, index: 3, value: path)
@@ -825,21 +1015,44 @@ public actor ContentIndexStore {
     }
 
     private func deleteChunks(db: OpaquePointer, fileID: Int64) throws {
-        let stmt = try Self.prepare(db, sql: "DELETE FROM chunks WHERE file_id = ?1;")
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try cachedStatement(
+            db, key: .deleteChunksByFile, sql: "DELETE FROM chunks WHERE file_id = ?1;")
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
         sqlite3_bind_int64(stmt, 1, fileID)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw Self.lastError(db, context: "delete chunks")
         }
     }
 
+    private func deleteVectors(db: OpaquePointer, fileID: Int64) throws {
+        let stmt = try cachedStatement(
+            db, key: .deleteVectorsByFile, sql: "DELETE FROM vectors WHERE file_id = ?1;")
+        defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
+        sqlite3_bind_int64(stmt, 1, fileID)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw Self.lastError(db, context: "delete vectors")
+        }
+    }
+
     private func deleteFiles(db: OpaquePointer, ids: [Int64]) throws {
-        let stmt = try Self.prepare(db, sql: "DELETE FROM files WHERE file_id = ?1;")
-        defer { sqlite3_finalize(stmt) }
-        for id in Set(ids) {
-            sqlite3_reset(stmt)
-            sqlite3_bind_int64(stmt, 1, id)
-            _ = sqlite3_step(stmt)
+        let unique = Set(ids)
+        guard !unique.isEmpty else { return }
+        try Self.exec(db, sql: "BEGIN IMMEDIATE;")
+        do {
+            let stmt = try cachedStatement(
+                db, key: .deleteFileByID, sql: "DELETE FROM files WHERE file_id = ?1;")
+            defer { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }
+            for id in unique {
+                sqlite3_reset(stmt)
+                sqlite3_bind_int64(stmt, 1, id)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw Self.lastError(db, context: "delete file")
+                }
+            }
+            try Self.exec(db, sql: "COMMIT;")
+        } catch {
+            try? Self.exec(db, sql: "ROLLBACK;")
+            throw error
         }
     }
 
@@ -860,35 +1073,86 @@ public actor ContentIndexStore {
             if let pointer { sqlite3_close(pointer) }
             throw ContentIndexError.openFailed(message)
         }
+        var ready = false
+        defer { if !ready { sqlite3_close(db) } }
         sqlite3_busy_timeout(db, 3_000)
         try exec(db, sql: "PRAGMA journal_mode = WAL;")
         try exec(db, sql: "PRAGMA synchronous = NORMAL;")
+        try exec(db, sql: "PRAGMA temp_store = MEMORY;")
+        try exec(db, sql: "PRAGMA cache_size = -8192;")
         try exec(db, sql: "PRAGMA foreign_keys = ON;")
 
         let versionStmt = try prepare(db, sql: "PRAGMA user_version;")
-        defer { sqlite3_finalize(versionStmt) }
-        let version: Int32 = sqlite3_step(versionStmt) == SQLITE_ROW ? sqlite3_column_int(versionStmt, 0) : 0
+        let version: Int32 = {
+            defer { sqlite3_finalize(versionStmt) }
+            return sqlite3_step(versionStmt) == SQLITE_ROW ? sqlite3_column_int(versionStmt, 0) : 0
+        }()
         if version == 0 {
-            try exec(db, sql: schemaSQL)
-            try exec(db, sql: "PRAGMA user_version = \(schemaVersion);")
+            try exec(db, sql: "BEGIN IMMEDIATE;")
+            do {
+                try exec(db, sql: schemaSQL)
+                try exec(db, sql: "PRAGMA user_version = \(schemaVersion);")
+                try exec(db, sql: "COMMIT;")
+            } catch {
+                try? exec(db, sql: "ROLLBACK;")
+                throw error
+            }
+        } else if version == 1 {
+            // Existing v1 databases store the three video timestamps. Upgrade transactionally
+            // while tolerating partially migrated columns, missing indexes/triggers, or missing FTS.
+            let hadFTS = tableExists(db, name: "chunks_fts")
+            try exec(db, sql: "BEGIN IMMEDIATE;")
+            do {
+                try exec(db, sql: schemaSQL)
+                let vectorCols = tableColumns(db, name: "vectors")
+                if !vectorCols.contains("page_number") {
+                    try exec(db, sql: "ALTER TABLE vectors ADD COLUMN page_number INTEGER;")
+                }
+                if !vectorCols.contains("line_number") {
+                    try exec(db, sql: "ALTER TABLE vectors ADD COLUMN line_number INTEGER;")
+                }
+                if !vectorCols.contains("excerpt") {
+                    try exec(db, sql: "ALTER TABLE vectors ADD COLUMN excerpt TEXT;")
+                }
+                if !hadFTS {
+                    try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
+                } else {
+                    do {
+                        try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check');")
+                    } catch {
+                        try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
+                    }
+                }
+                try exec(db, sql: "PRAGMA user_version = \(schemaVersion);")
+                try exec(db, sql: "COMMIT;")
+            } catch {
+                try? exec(db, sql: "ROLLBACK;")
+                throw error
+            }
         } else if version != schemaVersion {
-            // Incompatible future/old schema: reset cleanly so filename search stays unaffected.
-            try exec(
-                db,
-                sql: """
-                    DROP TABLE IF EXISTS vectors;
-                    DROP TRIGGER IF EXISTS chunks_ai;
-                    DROP TRIGGER IF EXISTS chunks_ad;
-                    DROP TRIGGER IF EXISTS chunks_au;
-                    DROP TABLE IF EXISTS chunks_fts;
-                    DROP TABLE IF EXISTS chunks;
-                    DROP TABLE IF EXISTS files;
-                    DROP TABLE IF EXISTS meta;
-                    """)
-            try exec(db, sql: schemaSQL)
-            try exec(db, sql: "PRAGMA user_version = \(schemaVersion);")
+            throw ContentIndexError.openFailed("The content index was created by a newer version of iFinder.")
         }
+        ready = true
         return db
+    }
+
+    private static func tableExists(_ db: OpaquePointer, name: String) -> Bool {
+        guard let stmt = try? prepare(db, sql: "SELECT 1 FROM sqlite_master WHERE name = ?1 LIMIT 1;") else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: name)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    private static func tableColumns(_ db: OpaquePointer, name: String) -> Set<String> {
+        guard let stmt = try? prepare(db, sql: "PRAGMA table_info(\(name));") else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var cols = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let col = columnText(stmt, 1) { cols.insert(col) }
+        }
+        return cols
     }
 
     private static let schemaSQL = """
@@ -954,6 +1218,9 @@ public actor ContentIndexStore {
           start_ms INTEGER,
           end_ms INTEGER,
           sample_ms INTEGER,
+          page_number INTEGER,
+          line_number INTEGER,
+          excerpt TEXT,
           vector BLOB NOT NULL
         );
         CREATE INDEX IF NOT EXISTS vectors_model_idx
@@ -988,13 +1255,18 @@ public actor ContentIndexStore {
     }
 
     private static func dotNormalizedFloat32(query: [Float], rawBytes: UnsafeRawPointer) -> Double {
-        var dot = 0.0
-        for index in query.indices {
-            let value = rawBytes.loadUnaligned(
-                fromByteOffset: index * MemoryLayout<Float>.size, as: Float.self)
-            dot += Double(query[index]) * Double(value)
+        guard Int(bitPattern: rawBytes).isMultiple(of: MemoryLayout<Float>.alignment) else {
+            var dot = 0.0
+            for index in query.indices {
+                let value = rawBytes.loadUnaligned(
+                    fromByteOffset: index * MemoryLayout<Float>.size, as: Float.self)
+                dot += Double(query[index]) * Double(value)
+            }
+            return dot
         }
-        return dot
+        var result: Float = 0
+        vDSP_dotpr(query, 1, rawBytes.assumingMemoryBound(to: Float.self), 1, &result, vDSP_Length(query.count))
+        return Double(result)
     }
 
     private static func fileSize(_ path: String) -> Int64 {

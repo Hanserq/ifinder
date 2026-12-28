@@ -97,7 +97,7 @@ struct CloudSyncSettingsView: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.iCloudSync)
         .onAppear { mainApp.send(.refreshICloudSync) }
         .confirmationDialog(

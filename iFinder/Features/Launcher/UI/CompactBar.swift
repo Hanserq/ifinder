@@ -44,22 +44,45 @@ struct CompactBar: View {
     let onSettled: () -> Void
     @Environment(PaletteState.self) private var palette
     @Environment(\.metrics) private var metrics
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
     @State private var isRevealed = false
+
+    private var glassStyle: LauncherGlassStyle {
+        LauncherGlassStyle(
+            isDark: scheme == .dark,
+            compact: true,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
+    }
 
     var body: some View {
         let geometry = CompactBarGeometry(metrics: metrics, count: commands.count)
         let revealed = isRevealed
+        let style = glassStyle
         Group {
-            // Glass casting its own shadow would give the window's shadow that soft halo to trace.
-            if Theme.glassCastsShadow {
-                glass(geometry: geometry, revealed: revealed)
+            if style.reduceTransparency {
+                silhouette(geometry: geometry, revealed: revealed, sparing: nil)
+                    .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+            } else if Theme.glassCastsShadow {
+                glass(geometry: geometry, revealed: revealed, style: style)
                     .mask { silhouette(geometry: geometry, revealed: revealed, sparing: nil) }
             } else {
-                glass(geometry: geometry, revealed: revealed)
+                glass(geometry: geometry, revealed: revealed, style: style)
             }
         }
-        .overlay { scrim(geometry: geometry, revealed: revealed) }
+        .overlay {
+            if !style.reduceTransparency {
+                scrim(geometry: geometry, revealed: revealed, style: style)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            rim(geometry: geometry, revealed: revealed, style: style)
+        }
         // Above the glass rather than inside it, where a morph would smear them.
         .overlay(alignment: .topLeading) {
             ForEach(Array(commands.enumerated()), id: \.element) { index, command in
@@ -70,20 +93,21 @@ struct CompactBar: View {
     }
 
     /// Left unmasked where it can be: any mask also clips the rim glass draws past its shape.
-    private func glass(geometry: CompactBarGeometry, revealed: Bool) -> some View {
+    private func glass(geometry: CompactBarGeometry, revealed: Bool, style: LauncherGlassStyle) -> some View {
         let capsule = Capsule(style: .continuous)
+        let material: Glass = style.usesClearGlass ? .clear : .regular
         // One container, or the buttons could never bead off the capsule they come out of.
         return GlassEffectContainer(spacing: metrics.scaled(BarMotion.blend)) {
             ZStack(alignment: .topLeading) {
                 capsule.fill(.clear)
                     .frame(width: geometry.capsuleWidth(revealed: revealed))
                     .frame(maxHeight: .infinity)
-                    .glassEffect(.regular, in: capsule)
+                    .glassEffect(material, in: capsule)
                     .animation(
                         reduceMotion ? nil : BarMotion.capsule.delay(BarMotion.revealDelay),
                         value: revealed)
                 ForEach(Array(commands.enumerated()), id: \.element) { index, command in
-                    button(command, at: index, geometry: geometry, revealed: revealed)
+                    button(command, at: index, geometry: geometry, revealed: revealed, material: material)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -91,7 +115,7 @@ struct CompactBar: View {
     }
 
     private func button(
-        _ command: CommandID, at index: Int, geometry: CompactBarGeometry, revealed: Bool
+        _ command: CommandID, at index: Int, geometry: CompactBarGeometry, revealed: Bool, material: Glass
     ) -> some View {
         Button {
             onRun(command)
@@ -107,7 +131,7 @@ struct CompactBar: View {
         .accessibilityAddTraits(selection == command ? [.isSelected] : [])
         .accessibilityHidden(!revealed)
         .glassEffect(
-            .regular.tint(selection == command ? Theme.Colors.compactShortcutSelectionTint : nil)
+            material.tint(selection == command ? Theme.Colors.compactShortcutSelectionTint : nil)
                 .interactive(), in: .circle
         )
         .scaleEffect(revealed ? 1 : BarMotion.parkedScale)
@@ -116,12 +140,46 @@ struct CompactBar: View {
         .animation(travel(index), value: revealed)
     }
 
-    /// The selected button stays out of the mask, so its tint reads undimmed.
-    private func scrim(geometry: CompactBarGeometry, revealed: Bool) -> some View {
-        Theme.Colors.panelScrim
-            .mask { silhouette(geometry: geometry, revealed: revealed, sparing: selection) }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+    /// Unified smoked tint; the selected button stays unmasked so its tint reads cleanly.
+    private func scrim(geometry: CompactBarGeometry, revealed: Bool, style: LauncherGlassStyle) -> some View {
+        ZStack {
+            style.tintColor.opacity(style.tintOpacity)
+            LinearGradient(
+                colors: [
+                    Color.white.opacity(style.sheenTopOpacity),
+                    .clear,
+                    Color.black.opacity(style.sheenBottomOpacity)
+                ],
+                startPoint: .top, endPoint: .bottom)
+        }
+        .mask { silhouette(geometry: geometry, revealed: revealed, sparing: selection) }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// Matches the expanded panel's top-lit rim so expansion reads as one continuous surface.
+    private func rim(geometry: CompactBarGeometry, revealed: Bool, style: LauncherGlassStyle) -> some View {
+        ZStack(alignment: .topLeading) {
+            Capsule(style: .continuous)
+                .strokeBorder(style.rimGradient, lineWidth: style.rimLineWidth)
+                .frame(width: geometry.capsuleWidth(revealed: revealed))
+                .frame(maxHeight: .infinity)
+                .animation(
+                    reduceMotion ? nil : BarMotion.capsule.delay(BarMotion.revealDelay),
+                    value: revealed)
+            ForEach(Array(commands.enumerated()), id: \.element) { index, command in
+                Circle()
+                    .strokeBorder(style.rimGradient, lineWidth: style.rimLineWidth)
+                    .frame(width: geometry.diameter, height: geometry.diameter)
+                    .opacity(revealed ? 1 : 0)
+                    .scaleEffect(revealed ? 1 : BarMotion.parkedScale)
+                    .position(revealed ? geometry.center(of: index) : geometry.parked)
+                    .animation(travel(index), value: revealed)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     /// The capsule and its buttons as they move, less the one `sparing` names.

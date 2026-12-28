@@ -32,41 +32,87 @@ struct FileSearchSettingsView: View {
             FileSearchScopesSection()
             FileSearchIgnoreSection()
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.fileSearch)
+    }
+}
+
+private enum FileSearchSemanticTone {
+    case granted
+    case attention
+    case present
+
+    func color(isDark: Bool, highContrast: Bool) -> Color {
+        switch self {
+        case .granted:
+            if isDark {
+                return highContrast
+                    ? Color(red: 0.48, green: 0.94, blue: 0.56)
+                    : Color(red: 0.36, green: 0.85, blue: 0.45)
+            }
+            return highContrast
+                ? Color(red: 0.04, green: 0.38, blue: 0.14)
+                : Color(red: 0.08, green: 0.50, blue: 0.20)
+        case .attention:
+            if isDark {
+                return highContrast
+                    ? Color(red: 1.0, green: 0.78, blue: 0.34)
+                    : Color(red: 1.0, green: 0.68, blue: 0.24)
+            }
+            return highContrast
+                ? Color(red: 0.52, green: 0.25, blue: 0.0)
+                : Color(red: 0.68, green: 0.36, blue: 0.0)
+        case .present:
+            if isDark {
+                return highContrast
+                    ? Color(red: 0.50, green: 0.94, blue: 0.95)
+                    : Color(red: 0.36, green: 0.84, blue: 0.86)
+            }
+            return highContrast
+                ? Color(red: 0.0, green: 0.34, blue: 0.36)
+                : Color(red: 0.0, green: 0.44, blue: 0.46)
+        }
     }
 }
 
 private struct FileSearchAccessSection: View {
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var granted = Permissions.hasFullDiskAccess()
     /// Nothing announces a grant made in System Settings, so the pane asks while it is open.
     private let refreshTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        let grantedColor = FileSearchSemanticTone.granted.color(
+            isDark: scheme == .dark, highContrast: contrast == .increased)
         Section {
             LabeledContent {
-                HStack(spacing: Theme.Spacing.lg) {
-                    HStack(spacing: Theme.Spacing.xs) {
-                        Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .accessibilityHidden(true)
-                        Text(granted ? "Granted" : "Optional")
-                    }
-                    .foregroundStyle(granted ? Color.green : Color.secondary)
+                HStack(spacing: Theme.Spacing.md) {
+                    SettingsStatusBadge(
+                        title: granted ? "Granted" : "Optional",
+                        systemImage: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        tint: granted ? grantedColor : .secondary)
                     Button(granted ? "Open…" : "Open Privacy Settings…") {
                         Permissions.openFullDiskAccessSettings()
                     }
                     .help("Open Privacy & Security and select Full Disk Access.")
                 }
             } label: {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                    SettingsRowTitle(.fileSearchFullDiskAccess, "Full Disk Access")
-                    Text(
-                        granted
-                            ? "iFinder can read every folder you add."
-                            : "Ordinary readable folders work without it. Protected folders need access."
-                    )
-                    .foregroundStyle(.secondary)
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    SettingsSymbolTile(
+                        symbol: granted ? "lock.open.fill" : "lock.shield.fill",
+                        tint: granted ? .green : .gray)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        SettingsRowTitle(.fileSearchFullDiskAccess, "Full Disk Access")
+                        Text(
+                            granted
+                                ? "iFinder can read every folder you add."
+                                : "Ordinary readable folders work without it. Protected folders need access."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
             }
         } header: {
@@ -108,10 +154,14 @@ private struct FileSearchIndexSection: View {
                     .disabled(!canRebuild)
                     .help("Crawls every scope again from scratch.")
             } label: {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                    SettingsRowTitle(.fileSearchIndex, "Indexed Items")
-                    summary
-                        .foregroundStyle(.secondary)
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    SettingsSymbolTile(symbol: "magnifyingglass", tint: .blue)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        SettingsRowTitle(.fileSearchIndex, "Indexed Items")
+                        summary
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         } header: {
@@ -162,33 +212,45 @@ private struct FileSearchIndexSection: View {
 private struct FileSearchContentSection: View {
     @Environment(AppSettings.self) private var settings
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var status: ContentIndexService.Status { mainApp.status.contentIndex }
+    private var attentionColor: Color {
+        FileSearchSemanticTone.attention.color(
+            isDark: scheme == .dark, highContrast: contrast == .increased)
+    }
 
     var body: some View {
         @Bindable var settings = settings
         return Section {
             Toggle(isOn: $settings.fileContentSearchEnabled) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                    SettingsRowTitle(.fileSearchContent, "Search inside files & video scenes")
-                    Text(verbatim: "Indexes text, code, PDF pages, image OCR, and video moments on this Mac.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    SettingsSymbolTile(symbol: "doc.text.magnifyingglass", tint: .purple)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        SettingsRowTitle(.fileSearchContent, "Search inside files & video scenes")
+                        Text(verbatim: "Indexes text, code, PDF pages, image OCR, and video moments on this Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
             if settings.fileContentSearchEnabled {
                 Toggle(isOn: $settings.fileContentIndexOnBattery) {
-                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                        Text(verbatim: "Index on battery power")
-                        Text(verbatim: "Off by default so indexing runs only while plugged into AC power. Never runs in Low Power Mode.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                        SettingsSymbolTile(symbol: "battery.100percent", tint: .green)
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                            Text(verbatim: "Index on battery power")
+                            Text(verbatim: "Off by default so indexing runs only while plugged into AC power. Never runs in Low Power Mode.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
                 LabeledContent {
-                    HStack(spacing: Theme.Spacing.md) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Button(status.isPaused ? "Resume" : "Pause") {
                             mainApp.send(.setContentIndexPaused(!status.isPaused))
                         }
@@ -203,27 +265,33 @@ private struct FileSearchContentSection: View {
                         } label: {
                             Text(verbatim: "Clear")
                         }
+                        .help("Remove indexed content and visual frames. Your files are not modified.")
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                         if status.waitingForLowPower {
-                            Label {
-                                Text(verbatim: "Paused — Low Power Mode is on (will resume automatically)")
-                            } icon: {
-                                Image(systemName: "bolt.batteryblock")
-                                    .foregroundStyle(.orange)
-                            }
+                            SettingsStatusBadge(
+                                title: "Low Power",
+                                systemImage: "bolt.batteryblock",
+                                tint: attentionColor)
+                            Text(verbatim: "Low Power Mode is on — indexing will resume automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         } else if status.waitingForACPower {
-                            Label {
-                                Text(verbatim: "Waiting for AC power — plug in Mac or enable “Index on battery power”")
-                            } icon: {
-                                Image(systemName: "powerplug")
-                                    .foregroundStyle(.orange)
-                            }
+                            SettingsStatusBadge(
+                                title: "Waiting for AC",
+                                systemImage: "powerplug",
+                                tint: attentionColor)
+                            Text(verbatim: "Plug in Mac or enable “Index on battery power”.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         } else if status.isRunning {
                             HStack(spacing: Theme.Spacing.xs) {
                                 ProgressView().controlSize(.mini)
                                 Text(verbatim: runningLabel)
+                                    .font(.caption.weight(.medium))
                                     .monospacedDigit()
                             }
                             if status.totalCount > 0 {
@@ -233,21 +301,28 @@ private struct FileSearchContentSection: View {
                                 ProgressView(
                                     value: min(fraction, Double(max(1, status.totalCount))),
                                     total: Double(max(1, status.totalCount)))
+                                    .progressViewStyle(.linear)
                                     .frame(maxWidth: 320)
                             }
                             Text(verbatim: statsSummary)
                                 .font(.caption2)
                                 .monospacedDigit()
                         } else if status.isPaused {
-                            Text(verbatim: "Paused")
+                            SettingsStatusBadge(title: "Paused", systemImage: "pause.circle.fill", tint: .secondary)
                         } else {
                             Text(verbatim: statsSummary)
+                                .font(.caption)
                                 .monospacedDigit()
                         }
                         if let error = status.lastError {
-                            Text(verbatim: error)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
+                            Label {
+                                Text(verbatim: error)
+                                    .font(.caption)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                            }
+                            .foregroundStyle(.orange)
                         }
                     }
                     .foregroundStyle(.secondary)
@@ -259,6 +334,7 @@ private struct FileSearchContentSection: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
                     } label: {
                         Text(verbatim: "Skipped reasons")
                             .font(.caption)
@@ -267,19 +343,22 @@ private struct FileSearchContentSection: View {
                 }
 
                 LabeledContent {
-                    HStack(spacing: Theme.Spacing.md) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Button("Choose Folder…", action: chooseModelFolder)
                         if !settings.fileContentModelPath.isEmpty {
                             Button("Clear") { settings.fileContentModelPath = "" }
                         }
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                        Text(verbatim: "Use Existing Model Folder")
-                        Text(verbatim: status.modelStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                    HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                        SettingsSymbolTile(symbol: "folder.badge.gearshape", tint: .gray)
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                            Text(verbatim: "Use Existing Model Folder")
+                            Text(verbatim: status.modelStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
                     }
                 }
 
@@ -288,9 +367,14 @@ private struct FileSearchContentSection: View {
                 }
 
                 if let error = mainApp.status.embeddingModels.lastError {
-                    Text(verbatim: error)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    Label {
+                        Text(verbatim: error)
+                            .font(.caption)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.orange)
                 }
             }
         } header: {
@@ -304,7 +388,7 @@ private struct FileSearchContentSection: View {
     }
 
     private var footerText: String {
-        "Stored locally in Application Support/ContentIndex and Models/. Once EmbeddingGemma 2 (Q8_0) is downloaded, visual video frame embeddings run directly on Apple Silicon Metal GPU inside iFinder (no llama-server required). Excluded folders, hidden rules, and cloud placeholders are skipped."
+        "Stored locally in Application Support/ContentIndex and Models/. Once EmbeddingGemma 2 (Q8_0) is downloaded, visual video frame embeddings run directly on Apple Silicon Metal GPU inside iFinder (no llama-server required). Settings checks model presence by file size; SHA-256 digests are verified before cold load. Excluded folders, hidden rules, and cloud placeholders are skipped."
     }
 
     private var runningLabel: String {
@@ -368,6 +452,8 @@ private struct FileSearchContentSection: View {
 
 private struct EmbeddingModelRow: View {
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let model: EmbeddingModelID
 
     private var state: EmbeddingModelManager.Status { mainApp.status.embeddingModels }
@@ -376,20 +462,26 @@ private struct EmbeddingModelRow: View {
     private var anotherDownloading: Bool { state.downloading != nil && !isDownloading }
 
     var body: some View {
+        let presentColor = FileSearchSemanticTone.present.color(
+            isDark: scheme == .dark, highContrast: contrast == .increased)
         LabeledContent {
             if isDownloading {
                 HStack(spacing: Theme.Spacing.sm) {
                     ProgressView(value: state.progressFraction)
-                        .frame(width: 90)
+                        .progressViewStyle(.linear)
+                        .frame(width: 96)
                     Button("Cancel") {
                         mainApp.send(.cancelEmbeddingModelDownload)
                     }
                 }
             } else if isInstalled {
                 HStack(spacing: Theme.Spacing.sm) {
-                    Label("Downloaded", systemImage: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
+                    SettingsStatusBadge(
+                        title: "Present · verified on load",
+                        systemImage: "checkmark.circle",
+                        tint: presentColor)
+                        .help("Detected by expected file size in Settings. SHA-256 integrity is verified before cold load.")
+                        .accessibilityLabel("Present, verified on load")
                     Button("Remove", role: .destructive) {
                         mainApp.send(.removeEmbeddingModel(model))
                     }
@@ -401,20 +493,25 @@ private struct EmbeddingModelRow: View {
                 .disabled(anotherDownloading)
             }
         } label: {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                Text(verbatim: model.displayName)
-                if isDownloading {
-                    let received = state.receivedBytes.formatted(.byteCount(style: .file))
-                    let total = state.totalBytes.formatted(.byteCount(style: .file))
-                    let file = state.currentFileName ?? ""
-                    Text(verbatim: "\(received) / \(total) · \(file)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                } else {
-                    Text(verbatim: model.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                SettingsSymbolTile(
+                    symbol: model == .embeddingGemma2 ? "sparkles" : "cube.box.fill",
+                    tint: model == .embeddingGemma2 ? .purple : .blue)
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                    Text(verbatim: model.displayName)
+                    if isDownloading {
+                        let received = state.receivedBytes.formatted(.byteCount(style: .file))
+                        let total = state.totalBytes.formatted(.byteCount(style: .file))
+                        let file = state.currentFileName ?? ""
+                        Text(verbatim: "\(received) / \(total) · \(file)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    } else {
+                        Text(verbatim: model.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -428,17 +525,21 @@ private struct FileSearchPrivacySection: View {
         @Bindable var settings = settings
         return Section {
             Toggle(isOn: $settings.fileSearchBlurPreviews) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                    Text(verbatim: "Blur image and video previews")
-                    Text(
-                        verbatim: "Blurs thumbnails in Grid View, inline preview, and timestamp Quick Look by default. Toggle anytime from the eye button in File Search."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                    SettingsSymbolTile(symbol: "eye.slash.fill", tint: .indigo)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                        Text(verbatim: "Blur image and video previews")
+                        Text(
+                            verbatim: "Blurs thumbnails in Grid View, inline preview, and timestamp Quick Look by default. Toggle anytime from the eye button in File Search."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
             }
         } header: {
             Text(verbatim: "Privacy")
+                .settingsSectionHeader()
         }
     }
 }
@@ -460,29 +561,36 @@ private struct FileSearchProjectDirsSection: View {
                         settings.fileSearchProjectDirs.removeAll { $0 == dir }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help("Remove \(dir)")
                     .accessibilityLabel("Remove \(dir)")
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: URL(filePath: dir).lastPathComponent)
-                        Text(verbatim: FileSearchScope.abbreviate(dir, homeDirectory: home))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    HStack(alignment: .center, spacing: Theme.Spacing.md) {
+                        SettingsSymbolTile(symbol: "folder.fill", tint: .blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: URL(filePath: dir).lastPathComponent)
+                            Text(verbatim: FileSearchScope.abbreviate(dir, homeDirectory: home))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
                 }
             }
-            HStack(spacing: Theme.Spacing.lg) {
+            HStack(spacing: Theme.Spacing.md) {
                 Button("Add Repository…", action: addRepos)
                 if !settings.fileSearchProjectDirs.isEmpty {
-                    Button("Clear") { settings.fileSearchProjectDirs = [] }
+                    Button("Clear", role: .destructive) { settings.fileSearchProjectDirs = [] }
                 }
             }
         } header: {
             Text(verbatim: "Coding Repositories (Directories Only)")
+                .settingsSectionHeader()
         } footer: {
             Text(
                 verbatim: "Source code files are excluded from automatic content indexing. Add repository folders here to find and open project directories by name without indexing inner files like index.html."
@@ -719,12 +827,16 @@ private struct PatternRow: View {
         LabeledContent {
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help("Remove \(pattern)")
             .accessibilityLabel("Remove \(pattern)")
         } label: {
             Text(pattern)
+                .font(.body.monospaced())
                 .lineLimit(1)
                 .truncationMode(.middle)
         }

@@ -174,7 +174,7 @@ struct BackupSettingsView: View {
                 SettingsSectionHeader(.backupSettingsFile)
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.backup)
         .onDisappear {
             preparingBackup?.cancel()
@@ -193,7 +193,7 @@ struct BackupSettingsView: View {
                     "Raycast is running — quit it to avoid hotkey conflicts.",
                     systemImage: "exclamationmark.triangle.fill"
                 )
-                .foregroundStyle(.orange)
+                .foregroundStyle(Theme.Colors.warning)
             }
         } else {
             Label(
@@ -209,10 +209,10 @@ struct BackupSettingsView: View {
         switch status {
         case .success(let message):
             Label(message, systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(Theme.Colors.success)
         case .failure(let message):
             Label(message, systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(Theme.Colors.warning)
         }
     }
 

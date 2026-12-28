@@ -14,7 +14,7 @@ struct SystemActionsSettingsView: View {
                 emptyMessage: LocalizedStringResource(
                     "system-actions-empty", defaultValue: "Nothing here yet."))
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.systemActions)
         .releasesFocusOnOutsideClick()
     }

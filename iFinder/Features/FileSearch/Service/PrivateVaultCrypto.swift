@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Streaming chunked AES-256-GCM encryption (`IFV2`), recovery-key wrapping, and key generation
@@ -137,23 +138,41 @@ nonisolated enum PrivateVaultCrypto {
         }
     }
 
+    /// Create once and keep the descriptor. Never truncate a path that another process just created.
+    static func exclusiveWriter(at destination: URL) throws -> FileHandle {
+        let fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    /// Open a regular file without following symlinks or blocking on special nodes.
+    private static func regularReader(at url: URL) throws -> FileHandle {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            Darwin.close(fd)
+            throw CryptoError.invalidHeader
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
     /// Streams `sourceURL` into `destinationURL` as chunked AES-256-GCM and returns plaintext hash/size.
     static func encryptFile(
         from sourceURL: URL,
         to destinationURL: URL,
         using key: SymmetricKey
     ) throws -> FileIntegrity {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        guard fm.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw CryptoError.corruptChunk }
-
-        let reader = try FileHandle(forReadingFrom: sourceURL)
+        let reader = try regularReader(at: sourceURL)
         defer { try? reader.close() }
-        let writer = try FileHandle(forWritingTo: destinationURL)
-        defer { try? writer.close() }
+        let writer = try exclusiveWriter(at: destinationURL)
+        var finished = false
+        defer {
+            if !finished {
+                try? writer.close()
+                try? FileManager.default.removeItem(at: destinationURL)
+            }
+        }
 
         let baseNonce = randomBytes(count: 12)
         var header = Data()
@@ -170,6 +189,7 @@ nonisolated enum PrivateVaultCrypto {
         var pendingChunk = try reader.read(upToCount: chunkSize) ?? Data()
 
         while true {
+            try Task.checkCancellation()
             let nextChunk = try reader.read(upToCount: chunkSize) ?? Data()
             let isLast = nextChunk.isEmpty
             hasher.update(data: pendingChunk)
@@ -189,6 +209,9 @@ nonisolated enum PrivateVaultCrypto {
             chunkIndex &+= 1
         }
 
+        try writer.synchronize()
+        try writer.close()
+        finished = true
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         return FileIntegrity(byteSize: totalBytes, sha256Hex: digest)
     }
@@ -200,20 +223,15 @@ nonisolated enum PrivateVaultCrypto {
         to destinationURL: URL,
         using key: SymmetricKey
     ) throws -> FileIntegrity {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        guard fm.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw CryptoError.corruptChunk }
-
+        let writer = try exclusiveWriter(at: destinationURL)
         do {
-            let integrity = try streamDecrypt(from: sourceURL, using: key) { chunk, writer in
-                try writer.write(contentsOf: chunk)
-            } destinationURL: { destinationURL }
+            let integrity = try streamDecrypt(from: sourceURL, using: key, writer: writer)
+            try writer.synchronize()
+            try writer.close()
             return integrity
         } catch {
-            try? fm.removeItem(at: destinationURL)
+            try? writer.close()
+            try? FileManager.default.removeItem(at: destinationURL)
             throw error
         }
     }
@@ -224,7 +242,7 @@ nonisolated enum PrivateVaultCrypto {
         using key: SymmetricKey,
         expected: FileIntegrity
     ) throws {
-        let actual = try streamDecryptNoOutput(from: sourceURL, using: key)
+        let actual = try streamDecrypt(from: sourceURL, using: key, writer: nil)
         guard actual == expected else { throw CryptoError.verificationFailed }
     }
 
@@ -234,12 +252,13 @@ nonisolated enum PrivateVaultCrypto {
         using key: SymmetricKey,
         maxBytes: Int64 = 64 * 1024 * 1024
     ) throws -> Data {
-        let reader = try FileHandle(forReadingFrom: sourceURL)
+        let reader = try regularReader(at: sourceURL)
         defer { try? reader.close() }
         let (baseNonce, _) = try readHeader(from: reader)
         var output = Data()
         var chunkIndex: UInt64 = 0
         while true {
+            try Task.checkCancellation()
             guard let frame = try readNextFrame(from: reader) else {
                 throw CryptoError.truncatedStream
             }
@@ -265,59 +284,47 @@ nonisolated enum PrivateVaultCrypto {
         return output
     }
 
-    private static func streamDecryptNoOutput(
-        from sourceURL: URL,
-        using key: SymmetricKey
-    ) throws -> FileIntegrity {
-        let reader = try FileHandle(forReadingFrom: sourceURL)
-        defer { try? reader.close() }
-        let (baseNonce, _) = try readHeader(from: reader)
-        var hasher = SHA256()
-        var totalBytes: Int64 = 0
-        var chunkIndex: UInt64 = 0
-
-        while true {
-            guard let frame = try readNextFrame(from: reader) else {
-                throw CryptoError.truncatedStream
-            }
-            let peek = try reader.read(upToCount: 1) ?? Data()
-            let isLast = peek.isEmpty
-            let nonce = try makeChunkNonce(baseNonce: baseNonce, index: chunkIndex)
-            let aad = makeChunkAAD(index: chunkIndex, isLast: isLast)
-            do {
-                let box = try AES.GCM.SealedBox(combined: frame)
-                guard Data(box.nonce) == Data(nonce) else { throw CryptoError.corruptChunk }
-                let plain = try AES.GCM.open(box, using: key, authenticating: aad)
-                hasher.update(data: plain)
-                totalBytes += Int64(plain.count)
-            } catch {
-                throw CryptoError.corruptChunk
-            }
-            if isLast { break }
-            try reader.seek(toOffset: reader.offset() - 1)
-            chunkIndex &+= 1
+    /// The original writer emits fixed-size frames except for the last. Validate the
+    /// declared size against the encrypted catalog before serving a partial media read.
+    static func mediaChunk(
+        at offset: Int64, length: Int64, from url: URL, using key: SymmetricKey
+    ) throws -> (start: Int64, data: Data) {
+        guard offset >= 0, offset < length else { throw CryptoError.truncatedStream }
+        let file = try regularReader(at: url)
+        defer { try? file.close() }
+        let (baseNonce, width) = try readHeader(from: file)
+        guard width == chunkSize else { throw CryptoError.invalidHeader }
+        let stride = Int64(width)
+        let index = offset / stride
+        let start = index * stride
+        let frames = 1 + (length - 1) / stride
+        // Four bytes of frame length, twelve bytes of nonce and a sixteen-byte tag.
+        let overhead = UInt64(headerByteCount) + UInt64(frames) * 32
+        guard try file.seekToEnd() == UInt64(length) + overhead else { throw CryptoError.truncatedStream }
+        try file.seek(toOffset: UInt64(headerByteCount) + UInt64(start) + UInt64(index) * 32)
+        let count = min(stride, length - start)
+        guard let frame = try readNextFrame(from: file), frame.count == Int(count) + 28 else {
+            throw CryptoError.corruptChunk
         }
-
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return FileIntegrity(byteSize: totalBytes, sha256Hex: digest)
+        let box = try AES.GCM.SealedBox(combined: frame)
+        let nonce = try makeChunkNonce(baseNonce: baseNonce, index: UInt64(index))
+        guard Data(box.nonce) == Data(nonce) else { throw CryptoError.corruptChunk }
+        let aad = makeChunkAAD(index: UInt64(index), isLast: index == frames - 1)
+        return (start, try AES.GCM.open(box, using: key, authenticating: aad))
     }
 
     private static func streamDecrypt(
-        from sourceURL: URL,
-        using key: SymmetricKey,
-        write: (Data, FileHandle) throws -> Void,
-        destinationURL: () -> URL
+        from sourceURL: URL, using key: SymmetricKey, writer: FileHandle?
     ) throws -> FileIntegrity {
-        let reader = try FileHandle(forReadingFrom: sourceURL)
+        let reader = try regularReader(at: sourceURL)
         defer { try? reader.close() }
-        let writer = try FileHandle(forWritingTo: destinationURL())
-        defer { try? writer.close() }
         let (baseNonce, _) = try readHeader(from: reader)
         var hasher = SHA256()
         var totalBytes: Int64 = 0
         var chunkIndex: UInt64 = 0
 
         while true {
+            try Task.checkCancellation()
             guard let frame = try readNextFrame(from: reader) else {
                 throw CryptoError.truncatedStream
             }
@@ -325,16 +332,12 @@ nonisolated enum PrivateVaultCrypto {
             let isLast = peek.isEmpty
             let nonce = try makeChunkNonce(baseNonce: baseNonce, index: chunkIndex)
             let aad = makeChunkAAD(index: chunkIndex, isLast: isLast)
-            do {
-                let box = try AES.GCM.SealedBox(combined: frame)
-                guard Data(box.nonce) == Data(nonce) else { throw CryptoError.corruptChunk }
-                let plain = try AES.GCM.open(box, using: key, authenticating: aad)
-                hasher.update(data: plain)
-                totalBytes += Int64(plain.count)
-                try write(plain, writer)
-            } catch {
-                throw CryptoError.corruptChunk
-            }
+            let box = try AES.GCM.SealedBox(combined: frame)
+            guard Data(box.nonce) == Data(nonce) else { throw CryptoError.corruptChunk }
+            let plain = try AES.GCM.open(box, using: key, authenticating: aad)
+            hasher.update(data: plain)
+            totalBytes += Int64(plain.count)
+            try writer?.write(contentsOf: plain)
             if isLast { break }
             try reader.seek(toOffset: reader.offset() - 1)
             chunkIndex &+= 1

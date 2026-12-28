@@ -17,8 +17,10 @@ struct MCPSettingsSection: View {
             }
             Group {
                 if store.servers.isEmpty {
-                    Text("No MCP servers yet.")
-                        .foregroundStyle(.secondary)
+                    SettingsEmptyState(
+                        systemImage: "wrench.and.screwdriver",
+                        title: "No MCP servers yet.",
+                        tint: SettingsTab.ai.tint)
                 } else {
                     ForEach(store.servers) { server in
                         MCPServerRow(
@@ -41,7 +43,7 @@ struct MCPSettingsSection: View {
             .settingsEnabled(appSettings.mcpEnabled)
             if let removalError {
                 Label(removalError, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Theme.Colors.warning)
             }
         } header: {
             SettingsSectionHeader(.aiMCPServers)
@@ -113,15 +115,22 @@ private struct MCPServerRow: View {
 
     var body: some View {
         SettingsRow(title: server.title, subtitle: subtitle) {
-            Image(systemName: "wrench.and.screwdriver")
-                .foregroundStyle(.primary)
+            SettingsSymbolTile(symbol: "wrench.and.screwdriver", tint: SettingsTab.ai.tint)
         } trailing: {
-            Button(action: onEdit) { Image(systemName: "pencil") }
-                .buttonStyle(.plain)
-                .help("Edit \(server.title)")
-                .accessibilityLabel("Edit \(server.title)")
+            SettingsStatusBadge(title: statusLabel, tint: statusTint)
+            Button(action: onEdit) {
+                Image(systemName: "pencil")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Edit \(server.title)")
+            .accessibilityLabel("Edit \(server.title)")
             Button(action: onRemove) {
-                Image(systemName: "trash").foregroundStyle(.red)
+                Image(systemName: "trash")
+                    .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Remove \(server.title)")
@@ -129,9 +138,21 @@ private struct MCPServerRow: View {
         }
     }
 
+    private var statusLabel: String {
+        server.isEnabled ? status.label : String(localized: "Disabled")
+    }
+
+    private var statusTint: Color {
+        guard server.isEnabled else { return .secondary }
+        switch status {
+        case .ready: return Theme.Colors.success
+        case .failed, .signInRequired: return Theme.Colors.warning
+        case .stopped, .connecting: return .secondary
+        }
+    }
+
     /// The slug leads, because it is the half a reader has to type into the composer.
     private var subtitle: String {
-        let state = server.isEnabled ? status.label : String(localized: "Disabled")
-        return "@\(server.slug) · \(state) · \(server.transport.summary)"
+        "@\(server.slug) · \(server.transport.summary)"
     }
 }

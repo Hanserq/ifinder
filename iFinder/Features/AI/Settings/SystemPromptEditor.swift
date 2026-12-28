@@ -5,6 +5,10 @@ struct SystemPromptEditor: View {
     @Binding var text: String
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
     @State private var isRevealed: Bool
 
     init(text: Binding<String>) {
@@ -16,6 +20,12 @@ struct SystemPromptEditor: View {
     private var isEditable: Bool { isEnabled && isRevealed }
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack(spacing: Theme.Spacing.sm) {
                 Text(text.isBlank ? "Nothing added" : "Added to every message")
@@ -26,6 +36,9 @@ struct SystemPromptEditor: View {
                     withAnimation(.easeOut(duration: Theme.Duration.enter)) { isRevealed.toggle() }
                 } label: {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                        .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(isRevealed ? "Hide the prompt" : "Show the prompt")
@@ -35,14 +48,8 @@ struct SystemPromptEditor: View {
             prompt
                 .padding(Theme.Spacing.sm)
                 .frame(height: Theme.Size.editorTextHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
-                        .fill(Theme.Colors.cardFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
-                        .strokeBorder(Theme.Colors.cardStroke, lineWidth: 1)
-                )
+                .background(style.controlFill, in: shape)
+                .overlay(shape.strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
         }
     }
 

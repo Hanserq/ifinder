@@ -148,8 +148,8 @@ struct FileSearchScreen: PaletteScreen {
                     }
                     .frame(width: paneWidth)
                     Rectangle()
-                        .fill(Theme.Colors.separator)
-                        .frame(width: Theme.Size.hairline)
+                        .fill(Theme.Colors.separator.opacity(0.65))
+                        .frame(width: 0.5)
                     FileSearchPreview(
                         result: selected,
                         blurred: core.settings.fileSearchBlurPreviews,
@@ -236,6 +236,11 @@ enum FileSearchActionsMenu {
         } else {
             scenes = []
         }
+        let moreMoments = result.additionalMoments.map { moment in
+            PopoverMenuItem(
+                title: "Play \(moment.timestamp) · \(moment.excerpt.prefix(48))", systemImage: "play.circle"
+            ) { coordinator.open(result.selecting(moment)) }
+        }
         let items =
             [
                 PopoverMenuItem(
@@ -246,7 +251,7 @@ enum FileSearchActionsMenu {
                 PopoverMenuItem(
                     title: String(localized: "Show in Finder"), systemImage: "folder", shortcut: "⌘↵"
                 ) { coordinator.showInFinder(result) }
-            ] + scenes + quickLook + [
+            ] + moreMoments + scenes + quickLook + [
                 PopoverMenuItem(title: String(localized: "Share…"), systemImage: "square.and.arrow.up") {
                     coordinator.share(result)
                 }

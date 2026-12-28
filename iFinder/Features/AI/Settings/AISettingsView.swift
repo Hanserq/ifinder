@@ -43,7 +43,7 @@ struct AISettingsView: View {
             }
             .settingsEnabled(appSettings.aiEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.ai)
         .settingsEditorPanel(isPresented: $providersPresented) {
             AIProvidersPanel(onDone: { providersPresented = false })

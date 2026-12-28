@@ -45,6 +45,36 @@ struct RootPaletteView: View {
     @State private var scroll = ScrollIntent(kind: .top)
     @State private var compactSelection = CompactBarSelection()
 
+    private func openVault(_ request: VaultShortcut) {
+        // Never retain the shortcut or its private filter on the launcher back stack.
+        vm.query = ""
+        vm.resetVaultNavigation()
+        if vm.mode == .launcher { vm.push(mode: .privateVault) }
+        vm.vaultRequestedHidden = request.hidden
+        let ticket = vm.resetToken
+        vm.selection = 0
+        let vault = core.privateVault
+        Task { @MainActor in
+            let success = await vault.unlock(fromLauncher: true)
+            guard vm.mode == .privateVault, vm.isVisible, vm.resetToken == ticket else {
+                if vm.mode != .privateVault || !vm.isVisible { vault.lockFromLauncher() }
+                return
+            }
+            guard success else {
+                if !vault.status.needsRecoveryCode && !vm.pop() { vm.prepare(mode: .launcher) }
+                return
+            }
+            if request.hidden {
+                vault.revealHiddenVault()
+                vault.enterHiddenVault()
+            } else {
+                vault.hideHiddenVault()
+            }
+            if vm.query.isEmpty { vm.query = request.filter }
+            land()
+        }
+    }
+
     private var presentation: PalettePresentation { core.paletteCoordinator.presentation }
     private var isCollapsed: Bool { presentation != .expanded }
 
@@ -352,10 +382,15 @@ struct RootPaletteView: View {
                 )
                 // The window's frame is the size source, so the glass and clip stay matched.
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .background(bareWindow ? .clear : Theme.Colors.panelScrim)
-                // Square, as rounded glass feathers its edge; the clip alone cuts a crisp corner.
                 .background {
-                    Color.clear.glassEffect(bareWindow ? .identity : .regular, in: Rectangle())
+                    if !bareWindow { LauncherGlass(compact: isCollapsed) }
+                }
+                .overlay {
+                    if !bareWindow {
+                        LauncherPanelRim(
+                            shape: RoundedRectangle(cornerRadius: metrics.radius.panel, style: .continuous),
+                            compact: isCollapsed)
+                    }
                 }
                 .overlay {
                     Theme.Colors.dialogDimming
@@ -464,34 +499,10 @@ struct RootPaletteView: View {
                     if !remainder.isEmpty { vm.query = remainder }
                     return
                 }
-                // Typing `pv ` in the launcher prompts Touch ID and opens the normal Private Vault.
-                if vm.mode == .launcher, !vm.isComposing,
-                    vm.query.count >= 3,
-                    vm.query.prefix(3).lowercased() == "pv "
+                if !vm.isComposing, vm.mode == .launcher || vm.mode == .privateVault,
+                    let request = VaultShortcut.parse(vm.query)
                 {
-                    let remainder = String(vm.query.dropFirst(3))
-                    vm.query = ""
-                    vm.vaultFolderID = nil
-                    vm.vaultFolderSubpath = ""
-                    vm.push(mode: .privateVault)
-                    if !remainder.isEmpty { vm.query = remainder }
-                    Task { @MainActor in
-                        let unlocked = await core.privateVault.unlock(fromLauncher: true)
-                        if !unlocked, vm.mode == .privateVault {
-                            vm.query = ""
-                            if !vm.pop() { vm.prepare(mode: .launcher) }
-                        }
-                    }
-                    return
-                }
-                // Typing `PVH` inside the unlocked Private Vault reveals the Hidden Vault folder tile.
-                if vm.mode == .privateVault, !vm.isComposing, core.privateVault.status.isUnlocked,
-                    vm.query.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .caseInsensitiveCompare("PVH") == .orderedSame
-                {
-                    core.privateVault.revealHiddenVault()
-                    vm.query = ""
-                    land()
+                    openVault(request)
                     return
                 }
                 if vm.mode == .fileSearch { vm.isBrowsingResults = false }
@@ -523,8 +534,7 @@ struct RootPaletteView: View {
                 searchFocused = !screen.hidesSearchField
                 if vm.mode != .uninstall { uninstall.cancel() }
                 if vm.mode != .privateVault {
-                    vm.vaultFolderID = nil
-                    vm.vaultFolderSubpath = ""
+                    vm.resetVaultNavigation()
                     core.privateVault.lockFromLauncher()
                 }
                 // Entering with no query is the blank screen's own request for recents.
@@ -736,7 +746,11 @@ struct RootPaletteView: View {
                             vm.vaultFolderID = nil
                             vm.selection = 0
                             break
-                        } else if core.privateVault.status.viewingHiddenVault {
+                        } else if vm.vaultBatchFolder != nil {
+                            vm.vaultBatchFolder = nil
+                            vm.selection = 0
+                            break
+                        } else if core.privateVault.status.viewingHiddenVault && !vm.vaultRequestedHidden {
                             core.privateVault.exitHiddenVault()
                             vm.selection = 0
                             break
@@ -938,7 +952,7 @@ struct RootPaletteView: View {
                                         ? Theme.Colors.controlHover : Theme.Colors.controlSurface))
                         .overlay(
                             RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
-                                .strokeBorder(Theme.Colors.cardStroke, lineWidth: 1))
+                                .strokeBorder(Theme.Colors.separator.opacity(0.65), lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
@@ -1015,7 +1029,8 @@ struct RootPaletteView: View {
     private var quickAITabHint: some View {
         BarButton(chrome: .rounded, action: cycleMode) {
             HStack(spacing: metrics.spacing.sm) {
-                Text("Quick AI")
+                Text(verbatim: core.aiSettings.defaultModel?.isOnDevice == true
+                    ? AppleIntelligence.title : String(localized: "Quick AI"))
                     .font(metrics.typography.bar)
                     .foregroundStyle(Theme.Colors.textSecondary)
                 KeyCapChip(text: "⇥", style: .outline)

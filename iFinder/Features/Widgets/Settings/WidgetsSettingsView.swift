@@ -86,7 +86,7 @@ struct WidgetsSettingsView: View {
                 .padding(.vertical, 6)
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.widgets)
         #if DEBUG
             .task(id: extensions.listingKey) { extensions.refresh() }
@@ -132,7 +132,7 @@ struct WidgetsSettingsView: View {
         if let index = layout.index(of: slot.kind) {
             HStack {
                 IconTile(symbol: slot.kind.symbol, tint: slot.kind.tint)
-                    .frame(width: 20, height: 20)
+                    .frame(width: SettingsListMetrics.iconSize, height: SettingsListMetrics.iconSize)
                 Text(slot.kind.title(in: extensions))
                 Spacer()
                 if !layout.sizes.isEmpty {
@@ -154,18 +154,21 @@ struct WidgetsSettingsView: View {
                 } label: {
                     Label("Move Left", systemImage: "chevron.left")
                 }
+                .controlSize(.small)
                 .disabled(index == 0)
                 Button {
                     edit { $0.move(slot.kind, to: index + 1) }
                 } label: {
                     Label("Move Right", systemImage: "chevron.right")
                 }
+                .controlSize(.small)
                 .disabled(index + 1 == layout.slots.count)
                 Button {
                     edit { $0.remove(slot.kind) }
                 } label: {
                     Label("Remove Widget", systemImage: "minus.circle")
                 }
+                .controlSize(.small)
             }
             .labelStyle(.iconOnly)
             .lineLimit(1)
@@ -174,11 +177,12 @@ struct WidgetsSettingsView: View {
 
     private func galleryCard(_ kind: LauncherWidget) -> some View {
         let added = layout.index(of: kind) != nil
-        return VStack(alignment: .leading, spacing: 6) {
+        let sampleShape = RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             WidgetSample(kind: kind)
                 .overlay {
                     if added {
-                        RoundedRectangle(cornerRadius: Theme.Radius.row).strokeBorder(.tint)
+                        sampleShape.strokeBorder(.tint, lineWidth: 1)
                     }
                 }
             HStack {
@@ -207,6 +211,8 @@ struct WidgetsSettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .lineLimit(2, reservesSpace: true)
         }
+        .padding(Theme.Spacing.md)
+        .settingsCardSurface(cornerRadius: Theme.Radius.settingsCard)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(kind.title(in: extensions))
     }

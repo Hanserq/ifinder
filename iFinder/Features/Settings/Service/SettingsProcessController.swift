@@ -9,6 +9,7 @@ final class SettingsProcessController {
     }
 
     private unowned let core: AppCore
+    private let vaultImports = VaultImportCoordinator()
     private var link: ProcessLink<SettingsWire.ToSettings, SettingsWire.ToMainApp>?
     private var mirror: SharedStateMirror?
     private var lastStatus: MainAppStatus?
@@ -96,6 +97,7 @@ final class SettingsProcessController {
             if pendingShow?.id == id { pendingShow = nil }
             activateSettings()
         case .closing:
+            vaultImports.stop()
             mirror?.flush()
             isClosing = true
             link?.send(.readyToClose)
@@ -119,6 +121,8 @@ final class SettingsProcessController {
         link = nil
         mirror = nil
         lastStatus = nil
+        vaultImports.reset()
+        core.vaultScanner.clearResults()
         hyperKeyInspection = HyperKeyInspection()
         calls.values.forEach { $0.cancel() }
         calls = [:]
@@ -145,6 +149,8 @@ final class SettingsProcessController {
             send(makeStatus())
         case .inspectHyperKey(let diagnostics):
             inspectHyperKey(diagnostics: diagnostics)
+        case .relaunchForHyperKey:
+            if core.hyperKey.status == .needsKeyboardAccess { core.relaunch() }
         case .restartHyperKey:
             core.hyperKey.restart()
             inspectHyperKey(diagnostics: true)
@@ -216,18 +222,23 @@ final class SettingsProcessController {
         case .dismissVaultRecoveryCode:
             core.privateVault.dismissPendingRecoveryCode()
         case .lockVault:
+            vaultImports.reset()
             core.privateVault.lock()
         case .revealHiddenVault:
             core.privateVault.revealHiddenVault()
         case .enterHiddenVault:
+            core.privateVault.revealHiddenVault()
             core.privateVault.enterHiddenVault()
         case .exitHiddenVault:
             core.privateVault.exitHiddenVault()
         case .moveVaultItemToKind(let id, let target):
             core.privateVault.moveItemToVaultKind(id: id, target: target)
-        case .addVaultFile(let path, let moveOriginal, let targetVault):
-            _ = core.privateVault.addFile(
-                from: URL(filePath: path), moveOriginal: moveOriginal, targetVault: targetVault)
+        case .importVaultItems(let request):
+            vaultImports.start(request, vault: core.privateVault, scanner: core.vaultScanner)
+        case .cancelVaultImport:
+            vaultImports.stop()
+        case .dismissVaultImport:
+            vaultImports.dismiss()
         case .openVaultItem(let id, let entryID):
             core.privateVault.open(id: id, entryID: entryID)
         case .toggleVaultQuickLook(let id, let entryID):
@@ -242,7 +253,8 @@ final class SettingsProcessController {
         case .revealVaultItem:
             break
         case .restoreVaultItem(let id):
-            _ = core.privateVault.restore(id: id)
+            guard vaultImports.progress?.isRunning != true else { return }
+            Task { _ = await core.privateVault.restoreAsync(id: id) }
         case .deleteVaultItem(let id):
             _ = core.privateVault.delete(id: id)
         case .downloadNSFWModel(let model):
@@ -254,6 +266,8 @@ final class SettingsProcessController {
         case .refreshNSFWModels:
             core.nsfwModels.refresh()
         case .startVaultScan(let folderPath, let engine, let sensitivity):
+            guard core.privateVault.status.isUnlocked, vaultImports.progress?.isRunning != true else { return }
+            vaultImports.dismiss()
             core.vaultScanner.startScan(
                 folder: URL(filePath: folderPath, directoryHint: .isDirectory),
                 engine: engine, sensitivity: sensitivity)
@@ -261,17 +275,6 @@ final class SettingsProcessController {
             core.vaultScanner.cancel()
         case .clearVaultScanResults:
             core.vaultScanner.clearResults()
-        case .moveScanCandidatesToVault(let paths, let targetVault):
-            var moved = Set<String>()
-            for path in paths {
-                let url = URL(filePath: path, directoryHint: .notDirectory)
-                if core.privateVault.addFile(from: url, moveOriginal: true, targetVault: targetVault) {
-                    moved.insert(path)
-                }
-            }
-            if !moved.isEmpty {
-                core.vaultScanner.removeCandidates(paths: moved)
-            }
         case .reloadCalendar:
             core.calendarCoordinator.applyEnabled()
         case .downloadDictationModel(let model):
@@ -324,8 +327,13 @@ final class SettingsProcessController {
                         else { return nil }
                         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78])
                     }
+                    guard core.privateVault.status.isUnlocked else { throw CancellationError() }
                     reply = .vaultThumbnail(jpeg)
                 case .scanCandidateThumbnail(let path, let isVideo, let timestampMS):
+                    guard core.privateVault.status.isUnlocked,
+                        let candidate = core.vaultScanner.status.candidates.first(where: { $0.path == path }),
+                        candidate.isCurrent, candidate.isVideo == isVideo, candidate.timestampMS == timestampMS
+                    else { throw CancellationError() }
                     let image = await NSFWContentScanner.makeReviewThumbnail(
                         path: path, isVideo: isVideo, timestampMS: timestampMS)
                     let jpeg = image.flatMap { img -> Data? in
@@ -334,6 +342,7 @@ final class SettingsProcessController {
                         else { return nil }
                         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])
                     }
+                    guard core.privateVault.status.isUnlocked else { throw CancellationError() }
                     reply = .vaultThumbnail(jpeg)
                 #if DEBUG
                     case .extensionLog(let extensionID):
@@ -440,6 +449,7 @@ final class SettingsProcessController {
     /// Coalesced, so a download's progress costs a message a tick rather than one per byte.
     private func observeStatus() {
         let generation = generation
+        if !core.privateVault.status.isUnlocked, vaultImports.progress != nil { vaultImports.reset() }
         let status = withObservationTracking {
             makeStatus()
         } onChange: { [weak self] in
@@ -475,8 +485,9 @@ final class SettingsProcessController {
             contentIndex: core.contentIndex.status,
             embeddingModels: core.embeddingModels.status,
             nsfwModels: core.nsfwModels.status,
-            vaultScanner: core.vaultScanner.status,
+            vaultScanner: core.privateVault.status.isUnlocked ? core.vaultScanner.status : .init(),
             privateVault: core.privateVault.status,
+            vaultImport: core.privateVault.status.isUnlocked ? vaultImports.progress : nil,
             cloudSync: MainAppStatus.CloudSync(
                 status: cloud.status, stopReason: cloud.stopReason, counts: cloud.counts,
                 waiting: cloud.waiting, setup: cloud.setup,

@@ -33,8 +33,10 @@ struct CommandsSettingsView: View {
                     LauncherItemRow(entry: entry)
                 }
                 if store.commands.isEmpty {
-                    Text("No custom commands yet.")
-                        .foregroundStyle(.secondary)
+                    SettingsEmptyState(
+                        systemImage: "terminal",
+                        title: "No custom commands yet.",
+                        tint: SettingsTab.commands.tint)
                 } else {
                     ForEach(sortedCommands) { command in
                         CustomCommandSettingsRow(
@@ -67,7 +69,7 @@ struct CommandsSettingsView: View {
             }
             .settingsEnabled(settings.customCommandsEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.commands)
         .releasesFocusOnOutsideClick()
     }
@@ -92,6 +94,7 @@ private struct CustomCommandSettingsRow: View {
         } trailing: {
             if !command.showsInRootSearch {
                 Image(systemName: "eye.slash")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .help("Hidden from root search")
             }
@@ -106,6 +109,8 @@ private struct CustomCommandSettingsRow: View {
 
             Button(action: onEdit) {
                 Image(systemName: "pencil")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Edit Custom Command")
@@ -113,7 +118,9 @@ private struct CustomCommandSettingsRow: View {
 
             Button(action: onDelete) {
                 Image(systemName: "trash")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete Custom Command")

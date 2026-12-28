@@ -8,6 +8,13 @@ enum ExecutableLocator {
         extraHomePaths: [String] = [],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) async -> URL? {
+        guard !command.isEmpty, !command.utf8.contains(0) else { return nil }
+        if command.hasPrefix("/") {
+            guard !command.hasSuffix("/") else { return nil }
+            let url = URL(fileURLWithPath: command)
+            return isExecutable(url) ? url : nil
+        }
+        guard !command.contains("/") else { return nil }
         // The shell's answer wins: a stale install in a well-known prefix can shadow the working one.
         if let path = await shellLookup(command, shell: loginShell()) {
             let url = URL(fileURLWithPath: path)
@@ -62,7 +69,10 @@ enum ExecutableLocator {
     }
 
     nonisolated private static func isExecutable(_ url: URL) -> Bool {
-        FileManager.default.isExecutableFile(atPath: url.path)
+        let path = url.path
+        var info = stat()
+        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        return FileManager.default.isExecutableFile(atPath: path)
     }
 
     /// `-i` reads the rc file that puts a version manager on PATH; a watchdog bounds a hang.

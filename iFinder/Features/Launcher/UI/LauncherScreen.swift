@@ -640,6 +640,11 @@ struct LauncherScreen: PaletteScreen {
                 openActions()
             },
             onDropped: { core.paletteCoordinator.dragLanded() },
+            onConfigureSuggestions: {
+                core.paletteCoordinator.hidePalette(restoreFocus: false)
+                core.settingsCoordinator.showSettings(
+                    tab: .general, revealing: .row(.generalGeneral, String(localized: "Show suggestions")))
+            },
             files: fileSection,
             fallbacks: fallbackSection
         )

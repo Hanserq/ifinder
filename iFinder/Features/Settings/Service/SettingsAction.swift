@@ -6,6 +6,7 @@ enum SettingsAction: Codable, Sendable {
     case resetLauncherRanking
     case inspectHyperKey(diagnostics: Bool)
     case restartHyperKey
+    case relaunchForHyperKey
     case setICloudSyncEnabled(Bool)
     case setICloudSyncIncluded(SyncCategory, Bool)
     case refreshICloudSync
@@ -44,7 +45,9 @@ enum SettingsAction: Codable, Sendable {
     case enterHiddenVault
     case exitHiddenVault
     case moveVaultItemToKind(String, PrivateVaultService.VaultKind)
-    case addVaultFile(String, moveOriginal: Bool, targetVault: PrivateVaultService.VaultKind?)
+    case importVaultItems(VaultImportRequest)
+    case cancelVaultImport
+    case dismissVaultImport
     case openVaultItem(String, entryID: String?)
     case toggleVaultQuickLook(String, entryID: String?)
     case closeVaultQuickLook
@@ -58,7 +61,6 @@ enum SettingsAction: Codable, Sendable {
     case startVaultScan(folderPath: String, engine: NSFWScanEngine, sensitivity: Double)
     case cancelVaultScan
     case clearVaultScanResults
-    case moveScanCandidatesToVault([String], targetVault: PrivateVaultService.VaultKind)
     case reloadCalendar
     case downloadDictationModel(DictationModel)
     case removeDictationModel(DictationModel)

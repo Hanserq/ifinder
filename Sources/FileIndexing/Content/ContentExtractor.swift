@@ -9,10 +9,10 @@ import PDFKit
 import Vision
 #endif
 
-/// Bounded local content extraction for text, code, PDF pages, and optional Vision OCR on images/scans.
+/// Bounded local content extraction for text, PDF pages, and optional Vision OCR on images/scans.
 /// Never reads cloud placeholders, symlinks, binaries, or files outside configured byte/page limits.
 public enum ContentExtractor {
-    public static let version = 1
+    public static let version = 2
 
     public struct Configuration: Sendable, Equatable {
         public var maxTextBytes: Int64
@@ -88,6 +88,13 @@ public enum ContentExtractor {
         }
     }
 
+    /// Stays excluded even when the user removes a default filename ignore rule or
+    /// selects the vault directory directly as a scope.
+    static func isProtected(_ path: String, prefixes: [String]) -> Bool {
+        if prefixes.contains(where: { FileSearchScope.contains($0, path) }) { return true }
+        return FileSearchPolicy.isInternalStorage(path)
+    }
+
     public static func extract(
         url: URL,
         identity: ContentFileIdentity,
@@ -128,17 +135,34 @@ public enum ContentExtractor {
                 return .skipped(.unreadable)
             }
             if probe.contains(0) { return .skipped(.binary) }
+            let maxTotal = configuration.maxTextBytes
+            guard let remainingLimit = Int(exactly: maxTotal - Int64(probe.count)) else {
+                return .skipped(.tooLarge)
+            }
             var data = Data()
-            if Int64(probe.count) >= identity.byteSize {
+            if Int64(probe.count) >= identity.byteSize && remainingLimit == 0 {
                 data = probe
+            } else if Int64(probe.count) >= identity.byteSize {
+                // Verify the file didn't grow past maxTextBytes after stat.
+                let extra = try? handle.read(upToCount: remainingLimit + 1)
+                if let extra, !extra.isEmpty {
+                    if extra.count > remainingLimit { return .skipped(.tooLarge) }
+                    if extra.contains(0) { return .skipped(.binary) }
+                    data.reserveCapacity(probe.count + extra.count)
+                    data.append(probe)
+                    data.append(extra)
+                } else {
+                    data = probe
+                }
             } else {
-                guard let remainder = try? handle.readToEnd() else {
+                guard let remainder = try? handle.read(upToCount: remainingLimit + 1) else {
                     return .skipped(.unreadable)
                 }
+                if remainder.count > remainingLimit { return .skipped(.tooLarge) }
+                if remainder.contains(0) { return .skipped(.binary) }
                 data.reserveCapacity(probe.count + remainder.count)
                 data.append(probe)
                 data.append(remainder)
-                if data.contains(0) { return .skipped(.binary) }
             }
             let text = String(decoding: data, as: UTF8.self)
             let chunks = chunkText(text, kind: kind, configuration: configuration)
@@ -151,8 +175,11 @@ public enum ContentExtractor {
         kind: ContentSourceKind,
         configuration: Configuration
     ) -> [ContentChunk] {
+        let maxLines = max(1, configuration.maxLinesPerChunk)
+        let maxChars = max(1, configuration.maxChunkCharacters)
         var chunks: [ContentChunk] = []
-        var buffer: [String] = []
+        var buffer: [Substring] = []
+        buffer.reserveCapacity(min(maxLines, 64))
         var chunkStartLine = 1
         var chunkStartByte: Int64 = 0
         var chunkBytes: Int64 = 0
@@ -161,6 +188,7 @@ public enum ContentExtractor {
         var currentByte: Int64 = 0
 
         func flush() {
+            guard !buffer.isEmpty else { return }
             let joined = buffer.joined(separator: "\n")
             let trimmed = joined.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -179,25 +207,79 @@ public enum ContentExtractor {
             chunkBytes = 0
         }
 
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        for line in lines {
-            let lineStr = String(line)
-            let lineByteLen = Int64(lineStr.utf8.count + 1)
+        func appendSegment(_ segment: Substring, lineNumber: Int, byteOffset: Int64, trailingNewline: Bool) {
+            let segmentChars = segment.count
+            let segmentBytes = Int64(segment.utf8.count) &+ (trailingNewline ? 1 : 0)
+            let addedChars = segmentChars > Int.max - 1 ? Int.max : segmentChars + 1
             if !buffer.isEmpty,
-                buffer.count >= configuration.maxLinesPerChunk
-                    || chunkChars + lineStr.count > configuration.maxChunkCharacters
+                buffer.count >= maxLines || addedChars > maxChars - chunkChars
             {
                 flush()
             }
             if buffer.isEmpty {
-                chunkStartLine = currentLine
-                chunkStartByte = currentByte
+                chunkStartLine = lineNumber
+                chunkStartByte = byteOffset
             }
-            buffer.append(lineStr)
-            chunkChars += lineStr.count + 1
-            chunkBytes += lineByteLen
+            buffer.append(segment)
+            chunkChars = addedChars > Int.max - chunkChars ? Int.max : chunkChars + addedChars
+            chunkBytes = segmentBytes > Int64.max - chunkBytes ? Int64.max : chunkBytes + segmentBytes
+        }
+
+        func emitLine(_ line: Substring, hasNewline: Bool) {
+            var remaining = line
+            var segmentOffset = currentByte
+            let lineCharCount = remaining.count
+            if lineCharCount <= maxChars {
+                appendSegment(remaining, lineNumber: currentLine, byteOffset: segmentOffset, trailingNewline: hasNewline)
+                let step = Int64(remaining.utf8.count) &+ (hasNewline ? 1 : 0)
+                currentByte = step > Int64.max - currentByte ? Int64.max : currentByte + step
+                currentLine += 1
+                return
+            }
+            // Split oversized single lines so one minified/log line cannot create a multi-MB chunk.
+            while !remaining.isEmpty {
+                let sliceEnd: String.Index
+                var count = 0
+                var cursor = remaining.startIndex
+                var lastWhitespace: String.Index?
+                let preferredMinBreak = maxChars / 2
+                while cursor < remaining.endIndex && count < maxChars {
+                    if remaining[cursor].isWhitespace && count >= preferredMinBreak {
+                        lastWhitespace = cursor
+                    }
+                    cursor = remaining.index(after: cursor)
+                    count += 1
+                }
+                if cursor < remaining.endIndex, let ws = lastWhitespace {
+                    sliceEnd = remaining.index(after: ws)
+                } else {
+                    sliceEnd = cursor
+                }
+                let piece = remaining[..<sliceEnd]
+                let isLastPiece = sliceEnd == remaining.endIndex
+                appendSegment(
+                    piece,
+                    lineNumber: currentLine,
+                    byteOffset: segmentOffset,
+                    trailingNewline: isLastPiece && hasNewline)
+                if !isLastPiece { flush() }
+                let pieceBytes = Int64(piece.utf8.count) &+ (isLastPiece && hasNewline ? 1 : 0)
+                segmentOffset = pieceBytes > Int64.max - segmentOffset ? Int64.max : segmentOffset + pieceBytes
+                remaining = remaining[sliceEnd...]
+            }
+            currentByte = segmentOffset
             currentLine += 1
-            currentByte += lineByteLen
+        }
+
+        var index = text.startIndex
+        while index < text.endIndex {
+            if let newline = text[index...].firstIndex(of: "\n") {
+                emitLine(text[index..<newline], hasNewline: true)
+                index = text.index(after: newline)
+            } else {
+                emitLine(text[index...], hasNewline: false)
+                break
+            }
         }
         flush()
         return chunks
@@ -210,40 +292,36 @@ public enum ContentExtractor {
     ) async -> Outcome {
         #if canImport(PDFKit)
         guard identity.byteSize > 0 else { return .skipped(.empty) }
-        return await Task.detached(priority: .utility) { () -> Outcome in
-            ContentFileIdentity.withoutMaterializing {
-                guard let document = PDFDocument(url: url) else {
-                    return .failed("PDF could not be opened")
-                }
-                if document.isLocked { return .skipped(.protectedMedia) }
-                let pageCount = min(document.pageCount, configuration.maxPDFPages)
-                var chunks: [ContentChunk] = []
-                for index in 0..<pageCount {
-                    if Task.isCancelled { return .failed("cancelled") }
-                    guard let page = document.page(at: index) else { continue }
-                    let rawText = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let finalText: String
-                    if !rawText.isEmpty {
-                        finalText = rawText
-                    } else if configuration.enableOCR,
-                        let cgImage = renderPDFPage(page, maxDimension: configuration.maxImageDimension)
-                    {
-                        finalText = recognizeText(
-                            in: cgImage, minimumConfidence: configuration.minimumOCRConfidence)
-                    } else {
-                        continue
-                    }
-                    guard !finalText.isEmpty else { continue }
-                    chunks.append(
-                        ContentChunk(
-                            sourceKind: .pdfPage,
-                            text: finalText,
-                            excerpt: ContentChunk.makeExcerpt(from: finalText),
-                            location: ContentMatchLocation(pageNumber: index + 1)))
-                }
-                return chunks.isEmpty ? .skipped(.empty) : .extracted(chunks)
+        return ContentFileIdentity.withoutMaterializing {
+            guard let document = PDFDocument(url: url) else {
+                return .failed("PDF could not be opened")
             }
-        }.value
+            if document.isLocked { return .skipped(.protectedMedia) }
+            let pageCount = min(document.pageCount, configuration.maxPDFPages)
+            var chunks: [ContentChunk] = []
+            for index in 0..<pageCount {
+                if Task.isCancelled { return .failed("cancelled") }
+                let pageText: String? = autoreleasepool {
+                    guard let page = document.page(at: index) else { return nil }
+                    let rawText = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rawText.isEmpty { return rawText }
+                    guard configuration.enableOCR,
+                        let cgImage = renderPDFPage(page, maxDimension: configuration.maxImageDimension)
+                    else { return nil }
+                    let recognized = recognizeText(
+                        in: cgImage, minimumConfidence: configuration.minimumOCRConfidence)
+                    return recognized.isEmpty ? nil : recognized
+                }
+                guard let finalText = pageText, !finalText.isEmpty else { continue }
+                chunks.append(
+                    ContentChunk(
+                        sourceKind: .pdfPage,
+                        text: finalText,
+                        excerpt: ContentChunk.makeExcerpt(from: finalText),
+                        location: ContentMatchLocation(pageNumber: index + 1)))
+            }
+            return chunks.isEmpty ? .skipped(.empty) : .extracted(chunks)
+        }
         #else
         return .skipped(.unsupportedType)
         #endif
@@ -254,8 +332,9 @@ public enum ContentExtractor {
         configuration: Configuration
     ) async -> Outcome {
         #if canImport(ImageIO) && canImport(Vision)
-        return await Task.detached(priority: .utility) { () -> Outcome in
-            ContentFileIdentity.withoutMaterializing {
+        return ContentFileIdentity.withoutMaterializing {
+            autoreleasepool {
+                if Task.isCancelled { return .failed("cancelled") }
                 guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                     return .skipped(.unreadable)
                 }
@@ -277,7 +356,7 @@ public enum ContentExtractor {
                         excerpt: ContentChunk.makeExcerpt(from: text))
                 ])
             }
-        }.value
+        }
         #else
         return .skipped(.unsupportedType)
         #endif
@@ -286,11 +365,20 @@ public enum ContentExtractor {
     #if canImport(PDFKit)
     private static func renderPDFPage(_ page: PDFPage, maxDimension: Int) -> CGImage? {
         let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else {
+            return nil
+        }
         let largest = max(bounds.width, bounds.height)
-        guard largest > 0 else { return nil }
+        guard largest.isFinite, largest > 0 else { return nil }
         let scale = min(2.0, CGFloat(maxDimension) / largest)
-        let width = max(1, Int((bounds.width * scale).rounded(.up)))
-        let height = max(1, Int((bounds.height * scale).rounded(.up)))
+        guard scale.isFinite, scale > 0 else { return nil }
+        let scaledWidth = bounds.width * scale
+        let scaledHeight = bounds.height * scale
+        guard scaledWidth.isFinite, scaledHeight.isFinite,
+            scaledWidth <= CGFloat(maxDimension) + 1, scaledHeight <= CGFloat(maxDimension) + 1
+        else { return nil }
+        let width = max(1, Int(scaledWidth.rounded(.up)))
+        let height = max(1, Int(scaledHeight.rounded(.up)))
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
             let context = CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,

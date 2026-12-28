@@ -33,6 +33,13 @@ final class FileSearchCoordinator {
         self.core = core
         indexer.onIndexChanged = { [weak self, weak session, weak indexer] in
             if indexer?.hasIndex != true { self?.clearScenes() }
+            if let self, indexer?.hasIndex == true {
+                self.core.fileSearchHistory.restrict(to: self.currentPolicy())
+                if self.settings.fileContentSearchEnabled { self.applyContentSettings() }
+            } else if let self, indexer?.status == .needsAccess {
+                self.core.fileSearchHistory.restrict(to: nil)
+                self.core.contentIndex.apply(enabled: false, policy: self.currentPolicy(), modelPath: "")
+            }
             session?.refresh(clearResults: indexer?.hasIndex != true)
         }
         indexer.onRecentChanged = { [weak session] in session?.refreshRecent() }
@@ -46,6 +53,7 @@ final class FileSearchCoordinator {
         if settings.fileSearchEnabled {
             indexer.apply(currentPolicy())
         }
+        core.fileSearchHistory.restrict(to: settings.fileSearchEnabled ? currentPolicy() : nil)
         indexer.setEnabled(settings.fileSearchEnabled)
         applyContentSettings()
         guard !settings.fileSearchEnabled else { return }
@@ -57,9 +65,11 @@ final class FileSearchCoordinator {
     func applyPolicy() {
         clearScenes()
         let policy = currentPolicy()
+        core.fileSearchHistory.restrict(to: settings.fileSearchEnabled ? policy : nil)
         indexer.apply(policy)
+        if settings.fileSearchEnabled { session.refresh(clearResults: true) }
         core.contentIndex.apply(
-            enabled: settings.fileSearchEnabled && settings.fileContentSearchEnabled,
+            enabled: settings.fileSearchEnabled && settings.fileContentSearchEnabled && indexer.status != .needsAccess,
             policy: policy,
             modelPath: settings.fileContentModelPath,
             allowBattery: settings.fileContentIndexOnBattery)
@@ -67,11 +77,11 @@ final class FileSearchCoordinator {
 
     func applyContentSettings() {
         core.contentIndex.apply(
-            enabled: settings.fileSearchEnabled && settings.fileContentSearchEnabled,
+            enabled: settings.fileSearchEnabled && settings.fileContentSearchEnabled && indexer.status != .needsAccess,
             policy: currentPolicy(),
             modelPath: settings.fileContentModelPath,
             allowBattery: settings.fileContentIndexOnBattery)
-        session.refresh()
+        session.refresh(clearResults: true)
     }
 
     private func currentPolicy() -> FileSearchPolicy {
@@ -88,7 +98,9 @@ final class FileSearchCoordinator {
 
     var favoriteFiles: [FileSearchResult] {
         guard settings.fileSearchEnabled else { return [] }
+        let policy = currentPolicy()
         return core.favorites.files(homeDirectory: FileManager.default.homeDirectoryForCurrentUser)
+            .filter { policy.allowsHistory(at: $0.id) }
     }
 
     /// Borrows the screen's session, so Search Files then opens on the request already answered.
@@ -192,7 +204,7 @@ final class FileSearchCoordinator {
                 }.value
             }
             guard !Task.isCancelled else { return }
-            guard valid else {
+            guard valid, settings.fileSearchEnabled, currentPolicy().allowsHistory(at: file.id) else {
                 core.showMessage(String(localized: "Video changed or unavailable"), tone: .danger)
                 return
             }
@@ -216,6 +228,9 @@ final class FileSearchCoordinator {
 
     func open(_ result: FileSearchResult) {
         core.fileSearchHistory.record(result)
+        if let moment = result.moment, moment.isVideoMoment {
+            return play(result, at: moment)
+        }
         if let moment = result.moment,
             let pageNumber = moment.pageNumber,
             result.url.pathExtension.lowercased() == "pdf"
@@ -270,16 +285,36 @@ final class FileSearchCoordinator {
     }
 
     func moveToVault(_ result: FileSearchResult) {
-        if core.privateVault.addFile(from: result.url, moveOriginal: true) {
-            core.videoScenes.forgetPath(result.id, isDirectory: result.isDirectory)
-            core.fileSearchHistory.removePrefix(path: result.id)
-            core.contentIndex.purgePath(result.id, isDirectory: result.isDirectory)
-            session.remove(result)
-            core.showMessage(String(localized: "Moved to Private Vault"))
-        } else {
-            core.showMessage(
-                core.privateVault.status.lastError ?? String(localized: "Couldn’t move item to vault"),
-                tone: .danger)
+        Task { @MainActor in
+            let vault = core.privateVault
+            let wasLocked = !vault.status.isUnlocked
+            if wasLocked {
+                guard await vault.unlock(fromLauncher: true) else {
+                    core.showMessage(vault.status.lastError ?? "Vault stayed locked", tone: .danger)
+                    return
+                }
+            }
+            if vault.status.pendingRecoveryCode != nil {
+                palette.query = ""
+                palette.resetVaultNavigation()
+                vault.hideHiddenVault()
+                palette.push(mode: .privateVault)
+                return
+            }
+            defer { if wasLocked { vault.lockFromLauncher() } }
+            guard await core.confirm(
+                title: "Move “\(result.name)” to Private Vault?",
+                message: "After verifying the encrypted copy, iFinder removes the original from its current folder. Restore it from Private Vault to bring it back.",
+                symbol: "lock.shield", confirmTitle: "Move to Private Vault") else { return }
+            core.showProgress("Moving to Private Vault…")
+            let success = await vault.addFileAsync(from: result.url, moveOriginal: true, targetVault: .standard)
+            core.hideProgress()
+            if success {
+                session.remove(result)
+                core.showMessage(String(localized: "Moved to Private Vault"))
+            } else {
+                core.showMessage(vault.status.lastError ?? "Couldn’t move item to vault", tone: .danger)
+            }
         }
     }
 

@@ -44,6 +44,54 @@ struct CurrencyRateStoreTests {
         fixture = try Fixture()
     }
 
+    @Test func missingOverridesUseTheDailyTableForRegionalAndCoinConversions() async throws {
+        let directory = fixture.directory.url
+        let data = Data(#"{"date":"2026-12-27","usd":{"usd":1,"eur":0.9,"inr":80,"btc":0.00005}}"#.utf8)
+        let now = try Date.ISO8601FormatStyle().year().month().day().parse("2026-12-28")
+        let table = try DailyRates.Table.decode(data, now: now)
+        let store = CurrencyRateStore(fileURL: fixture.fileURL, wait: { _ in }) { feed in
+            try await CurrencyRateStore.load(feed, directory: directory) { table }
+        }
+        await store.refresh([.fiat, .crypto])
+        let regional = CalcEngine.evaluate("45 usd", now: now, calendar: .current, rates: store.rates, region: "INR")
+        #expect(regional?.payload == .value(display: "3,600.00 INR", copyText: "3600.00 INR"))
+        let coin = CalcEngine.evaluate("1 BTC to EUR", now: now, calendar: .current, rates: store.rates)
+        #expect(coin?.payload == .value(display: "18,000.00 EUR", copyText: "18000.00 EUR"))
+    }
+
+    @Test func ownerOverridesNeverContactTheProvider() async throws {
+        let dir = fixture.directory.url
+        for data in [Self.fiat, Data("invalid".utf8)] {
+            try data.write(to: dir.appending(path: "fiat.json"))
+            let local = try await CurrencyRateStore.load(.fiat, directory: dir) {
+                Issue.record("Unexpected public rate lookup")
+                throw URLError(.badServerResponse)
+            }
+            #expect(local == data)
+        }
+    }
+
+    @Test func malformedOrStaleDailyTablesAreRejected() throws {
+        let now = try Date.ISO8601FormatStyle().year().month().day().parse("2026-12-28")
+        for body in [
+            #"{"date":"2020-01-01","usd":{"usd":1,"eur":0.9,"btc":0.00005}}"#,
+            #"{"date":"2026-12-27","usd":{"usd":0,"eur":0.9,"btc":0.00005}}"#,
+            #"{"date":"2030-01-01","usd":{"usd":1,"eur":0.9,"btc":0.00005}}"#,
+            #"{"date":"invalid","usd":{}}"#
+        ] {
+            #expect(throws: (any Error).self) { try DailyRates.Table.decode(Data(body.utf8), now: now) }
+        }
+    }
+
+    @Test func legacyMissingFileCooldownDoesNotBlockFirstOnlineLookup() async throws {
+        let retry = fixture.date.addingTimeInterval(1200).timeIntervalSinceReferenceDate
+        try Data(#"{"fiat":{"retryAt":\#(retry)}}"#.utf8).write(to: fixture.fileURL)
+        let store = fixture.makeStore()
+        await store.refresh([.fiat])
+        #expect(fixture.calls == [.fiat])
+        #expect(store.status(for: [.fiat]) == .updated(fixture.date))
+    }
+
     @Test func ordinaryCalculationsNeverStartARequest() async throws {
         let store = fixture.makeStore()
         for query in ["2+2", "$10 + $5", "10 pounds to kg", "1 btc to sats"] {

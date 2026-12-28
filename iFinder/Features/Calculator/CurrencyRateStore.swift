@@ -17,6 +17,8 @@ final class CurrencyRateStore {
     private struct Entry: Codable, Sendable {
         var snapshot: CurrencyFeed.Snapshot?
         var retryAt: Date?
+        // Older builds recorded a failure whenever the optional override file was absent.
+        var triedDailyProvider: Bool?
 
         private static let lifetime: TimeInterval = 24 * 3600
         private static let offlineDelay: TimeInterval = 60
@@ -28,12 +30,13 @@ final class CurrencyRateStore {
         }
 
         func isCoolingDown(at now: Date) -> Bool {
-            guard let retryAt else { return false }
+            guard triedDailyProvider == true, let retryAt else { return false }
             let remaining = retryAt.timeIntervalSince(now)
             return remaining > 0 && remaining <= Self.retryDelay
         }
 
         mutating func recordFailure(_ error: any Error, at now: Date) {
+            triedDailyProvider = true
             let offline = (error as? URLError)?.code == .notConnectedToInternet
             retryAt = now.addingTimeInterval(offline ? Self.offlineDelay : Self.retryDelay)
         }
@@ -184,13 +187,116 @@ final class CurrencyRateStore {
         try feed.snapshot(from: data, now: date)
     }
 
-    // Optional owner-supplied snapshots use the same validated schema as the calculator.
     @concurrent private static func body(_ feed: CurrencyFeed) async throws -> Data {
-        let filename = switch feed {
-        case .fiat: "fiat.json"
-        case .crypto: "crypto.json"
+        try await load(feed, directory: AppPaths.applicationSupport().appending(path: "Rates")) {
+            try await DailyRates.shared.table()
         }
-        let file = AppPaths.applicationSupport().appending(path: "Rates").appending(path: filename)
-        return try Data(contentsOf: file)
+    }
+
+    @concurrent static func load(
+        _ feed: CurrencyFeed, directory: URL, download: @Sendable () async throws -> DailyRates.Table
+    ) async throws -> Data {
+        let file = directory.appending(path: feed.rawValue + ".json")
+        do {
+            return try Data(contentsOf: file)
+        } catch CocoaError.fileReadNoSuchFile {
+            // An existing owner override, including an invalid one, must never trigger a network request.
+            return try await download().payload(for: feed)
+        }
+    }
+}
+
+/// Both currency feeds use one fixed USD table. No search text, amount or region leaves the Mac.
+actor DailyRates {
+    static let shared = DailyRates()
+    private var pending: Task<Table, Error>?
+
+    struct Table: Decodable, Sendable {
+        let date: String
+        let usd: [String: Double]
+
+        static func decode(_ data: Data, now: Date) throws -> Self {
+            let table = try JSONDecoder().decode(Self.self, from: data)
+            let format = Date.ISO8601FormatStyle().year().month().day()
+            let day = try format.parse(table.date)
+            guard format.format(day) == table.date, (-86400...259200).contains(now.timeIntervalSince(day)),
+                table.usd["usd"] == 1, (table.usd["eur"] ?? 0) > 0, (table.usd["btc"] ?? 0) > 0
+            else { throw URLError(.cannotParseResponse) }
+            return table
+        }
+
+        // Keep the existing local-file formats and the engine's validation for both feeds.
+        func payload(for feed: CurrencyFeed) throws -> Data {
+            let coins = Set(CurrencyFeed.cryptoCodes)
+            var quotes: [String: Double] = [:]
+            for (key, rate) in usd where rate.isFinite && rate > 0 {
+                guard key.utf8.allSatisfy({ (97...122).contains($0) }) else { continue }
+                let code = key.uppercased()
+                switch feed {
+                case .fiat:
+                    if code.count == 3 && code != "USD" && !coins.contains(code) { quotes["USD" + code] = rate }
+                case .crypto:
+                    // The local coin file expresses USD per coin, the public table coins per USD.
+                    if coins.contains(code), (1 / rate).isFinite { quotes[code] = 1 / rate }
+                }
+            }
+            switch feed {
+            case .fiat:
+                return try JSONSerialization.data(withJSONObject: ["success": true, "source": "USD", "quotes": quotes])
+            case .crypto:
+                return try JSONSerialization.data(withJSONObject: ["success": true, "target": "USD", "rates": quotes])
+            }
+        }
+    }
+
+    func table() async throws -> Table {
+        if let pending { return try await pending.value }
+        let task = Task { try await Self.download() }
+        pending = task
+        defer { pending = nil }
+        return try await task.value
+    }
+
+    private static func download() async throws -> Table {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let sources = [
+            "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json",
+            "https://latest.currency-api.pages.dev/v1/currencies/usd.min.json"
+        ]
+        var failure: Error = URLError(.badServerResponse)
+        for source in sources {
+            do {
+                try Task.checkCancellation()
+                guard let url = URL(string: source) else { throw URLError(.badURL) }
+                let (bytes, response) = try await session.bytes(from: url)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                var data = Data()
+                for try await byte in bytes {
+                    guard data.count < 128 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
+                    data.append(byte)
+                }
+                return try Table.decode(data, now: Date())
+            } catch {
+                if (error as? URLError)?.code == .notConnectedToInternet { throw error }
+                failure = error
+            }
+        }
+        throw failure
+    }
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
     }
 }

@@ -94,8 +94,8 @@ private struct WeatherCityPicker: View {
                         .padding(Theme.Spacing.sm)
                         .contentShape(Rectangle())
                         .background(
-                            selected ? Color.accentColor.opacity(0.12) : .clear,
-                            in: RoundedRectangle(cornerRadius: Theme.Radius.menu))
+                            selected ? Theme.Colors.selection : .clear,
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .onHover { if $0 { search.highlight = index } }

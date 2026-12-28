@@ -6,6 +6,7 @@ public enum ContentSourceKind: String, Codable, Sendable, Equatable {
     case code
     case pdfPage = "pdf_page"
     case imageOCR = "image_ocr"
+    case imageSemantic = "image_semantic"
     case videoOCR = "video_ocr"
     case videoLabel = "video_label"
     case videoSemantic = "video_semantic"
@@ -17,6 +18,7 @@ public enum ContentSourceKind: String, Codable, Sendable, Equatable {
         case .code: "Code"
         case .pdfPage: "PDF"
         case .imageOCR: "Image text"
+        case .imageSemantic: "Image match"
         case .videoOCR: "Scene text"
         case .videoLabel: "Scene label"
         case .videoSemantic: "Visual match"
@@ -144,10 +146,38 @@ public struct ContentChunk: Codable, Sendable, Equatable {
     }
 
     public static func makeExcerpt(from text: String, maxLength: Int = 160) -> String {
-        let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard collapsed.count > maxLength else { return collapsed }
-        let prefix = String(collapsed.prefix(max(1, maxLength - 1)))
-        return prefix + "…"
+        guard maxLength > 0 else { return "" }
+        let targetPrefix = max(1, maxLength - 1)
+        var result = ""
+        result.reserveCapacity(min(text.utf8.count, maxLength + 4))
+        var emitted = 0
+        var prefixEndIndex = result.endIndex
+        var pendingSpace = false
+        var sawContent = false
+
+        for ch in text {
+            if ch.isWhitespace {
+                if sawContent { pendingSpace = true }
+                continue
+            }
+            if pendingSpace {
+                if emitted >= maxLength {
+                    return String(result[..<prefixEndIndex]) + "…"
+                }
+                result.append(" ")
+                emitted += 1
+                if emitted == targetPrefix { prefixEndIndex = result.endIndex }
+                pendingSpace = false
+            }
+            if emitted >= maxLength {
+                return String(result[..<prefixEndIndex]) + "…"
+            }
+            result.append(ch)
+            emitted += 1
+            if emitted == targetPrefix { prefixEndIndex = result.endIndex }
+            sawContent = true
+        }
+        return result
     }
 }
 
@@ -157,19 +187,39 @@ public struct ContentEmbeddingRecord: Codable, Sendable, Equatable {
     public let preprocessingVersion: Int
     public let vector: [Float]
     public let location: ContentMatchLocation
+    public let excerpt: String?
 
     public init(
         sourceKind: ContentSourceKind,
         modelRevision: String,
         preprocessingVersion: Int,
         vector: [Float],
-        location: ContentMatchLocation = ContentMatchLocation()
+        location: ContentMatchLocation = ContentMatchLocation(),
+        excerpt: String? = nil
     ) {
         self.sourceKind = sourceKind
         self.modelRevision = modelRevision
         self.preprocessingVersion = preprocessingVersion
         self.vector = vector
         self.location = location
+        self.excerpt = excerpt
+    }
+}
+
+/// Local-only hook. The app owns inference and the file index owns validation and persistence.
+public struct ContentEmbeddingProvider: Sendable {
+    public let modelRevision: String
+    public let preprocessingVersion: Int
+    let generate: @Sendable (URL, [ContentChunk]) async throws -> [ContentEmbeddingRecord]
+
+    public init(
+        modelRevision: String,
+        preprocessingVersion: Int,
+        generate: @escaping @Sendable (URL, [ContentChunk]) async throws -> [ContentEmbeddingRecord]
+    ) {
+        self.modelRevision = modelRevision
+        self.preprocessingVersion = preprocessingVersion
+        self.generate = generate
     }
 }
 

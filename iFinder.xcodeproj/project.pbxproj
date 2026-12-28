@@ -7,11 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A35EA48177C635D0CF4B61B4 /* score_nsfw_onnx.py in Resources */ = {isa = PBXBuildFile; fileRef = E1573F8290EE075CDFB0D2E5 /* score_nsfw_onnx.py */; };
 		0A6FDD413D8FEDDA413B69A6 /* ClipboardTextHelper in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = CEE5FA2E56073002C2DA6D6A /* ClipboardTextHelper */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		13B95710F2DE9DF047E4363A /* FileIndexHelper in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 49189B798CFFB81477BF04CB /* FileIndexHelper */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		146154C182E5942098439626 /* ProcessIO in Frameworks */ = {isa = PBXBuildFile; productRef = 178CFDEB3EBDCC23A9A89D7F /* ProcessIO */; };
 		4E2E823C3770CECA7197A322 /* SyntaxHighlighting in Frameworks */ = {isa = PBXBuildFile; productRef = 50EFFD859DA1440BBFA4D233 /* SyntaxHighlighting */; };
 		4F4F5139DEF945358D12904F /* SceneSearch in Frameworks */ = {isa = PBXBuildFile; productRef = BB071260539B42DCBE9444D9 /* SceneSearch */; };
+		B73C020384280DE0018D0272 /* GemmaEmbed in Frameworks */ = {isa = PBXBuildFile; productRef = EBB4880201200348F01D1AA0 /* GemmaEmbed */; };
 		66275B126072B140C7B407B3 /* DictationCore in Frameworks */ = {isa = PBXBuildFile; productRef = 83AF3621D45285090C0DE0B9 /* DictationCore */; };
 		6B3A9A37600C941DF38F9171 /* NOTICE.md in Resources */ = {isa = PBXBuildFile; fileRef = B36FACE26406FD2205FEF03E /* NOTICE.md */; };
 		6C5A5C8A5F0AA96313149253 /* ProcessIO in Frameworks */ = {isa = PBXBuildFile; productRef = EAC9FD272DB17C4850B1F891 /* ProcessIO */; };
@@ -77,6 +79,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+        E1573F8290EE075CDFB0D2E5 /* score_nsfw_onnx.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = Scripts/score_nsfw_onnx.py; sourceTree = SOURCE_ROOT; };
 		42BF5FF516A29ABBECBF576D /* DictationHelper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DictationHelper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		49189B798CFFB81477BF04CB /* FileIndexHelper */ = {isa = PBXFileReference; includeInIndex = 0; path = FileIndexHelper; sourceTree = BUILT_PRODUCTS_DIR; };
 		5392500F86E23C099D33561D /* iFinder.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = iFinder.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -84,6 +87,7 @@
 		E969504624DEF792767A201C /* iFinderEndToEndTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = iFinderEndToEndTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		5DFCB83AE3F94B2A763E407C /* SyntaxHighlighting */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SyntaxHighlighting; path = Packages/SyntaxHighlighting; sourceTree = SOURCE_ROOT; };
 		1DF8671EEDF84B22BBFC1C41 /* SceneSearch */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SceneSearch; path = Modules/SceneSearch; sourceTree = SOURCE_ROOT; };
+		54C32686A01BA9F8E00004D0 /* GemmaEmbed */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GemmaEmbed; path = Modules/GemmaEmbed; sourceTree = SOURCE_ROOT; };
 		816B7042740F0446E4EF3FD7 /* iFinder.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = iFinder.xcconfig; sourceTree = "<group>"; };
 		B36FACE26406FD2205FEF03E /* NOTICE.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = NOTICE.md; sourceTree = "<group>"; };
 		C2133DE3A989008016DB2793 /* Package.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Package.swift; sourceTree = "<group>"; };
@@ -231,6 +235,7 @@
 				AF04BEDD1792ACA87B06E32B /* CalculatorEngine in Frameworks */,
 				4E2E823C3770CECA7197A322 /* SyntaxHighlighting in Frameworks */,
 				4F4F5139DEF945358D12904F /* SceneSearch in Frameworks */,
+				B73C020384280DE0018D0272 /* GemmaEmbed in Frameworks */,
 				734A9EB8A230A44DEA8F8170 /* DictationCore in Frameworks */,
 				9583044B0D2A22B8C2F47B5E /* FileIndexing in Frameworks */,
 				146154C182E5942098439626 /* ProcessIO in Frameworks */,
@@ -267,6 +272,7 @@
 				EECB603265B6F856A4DD3353 /* CalculatorEngine */,
 				5DFCB83AE3F94B2A763E407C /* SyntaxHighlighting */,
 				1DF8671EEDF84B22BBFC1C41 /* SceneSearch */,
+				54C32686A01BA9F8E00004D0 /* GemmaEmbed */,
 			);
 			path = Packages;
 			sourceTree = "<group>";
@@ -414,6 +420,7 @@
 				9D2EE012483F8D40618B1A07 /* CalculatorEngine */,
 				50EFFD859DA1440BBFA4D233 /* SyntaxHighlighting */,
 				BB071260539B42DCBE9444D9 /* SceneSearch */,
+				EBB4880201200348F01D1AA0 /* GemmaEmbed */,
 				A57A2E80A46B7C3D0AA46D58 /* DictationCore */,
 				309DF20801974EB74FA13860 /* FileIndexing */,
 				178CFDEB3EBDCC23A9A89D7F /* ProcessIO */,
@@ -524,6 +531,7 @@
 				457A19181B464AC93A841C60 /* XCLocalSwiftPackageReference "Packages/CalculatorEngine" */,
 				A1A5FABB99C63F794B300D5E /* XCLocalSwiftPackageReference "Packages/SyntaxHighlighting" */,
 				DD72B3FA487244BE8C6F260C /* XCLocalSwiftPackageReference "Modules/SceneSearch" */,
+				575BA84869FA0037C691EE59 /* XCLocalSwiftPackageReference "Modules/GemmaEmbed" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 114270CAA80F01D311693B63 /* Products */;
@@ -546,6 +554,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				6B3A9A37600C941DF38F9171 /* NOTICE.md in Resources */,
+				A35EA48177C635D0CF4B61B4 /* score_nsfw_onnx.py in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -789,7 +798,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 4;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				DICTATION_EXECUTABLE_NAME = "iFinder Dev Dictation";
@@ -810,7 +819,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.1;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -934,7 +943,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 4;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEPLOYMENT_POSTPROCESSING = YES;
@@ -952,7 +961,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.1;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -999,7 +1008,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 4;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				DICTATION_EXECUTABLE_NAME = "iFinder Dev E2E Dictation";
@@ -1014,7 +1023,7 @@
 					"DEBUG=1",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.3.1;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1236,6 +1245,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Modules/SceneSearch;
 		};
+		575BA84869FA0037C691EE59 /* XCLocalSwiftPackageReference "Modules/GemmaEmbed" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Modules/GemmaEmbed;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1254,6 +1267,10 @@
 		BB071260539B42DCBE9444D9 /* SceneSearch */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = SceneSearch;
+		};
+		EBB4880201200348F01D1AA0 /* GemmaEmbed */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = GemmaEmbed;
 		};
 		5ABADF16B7160B6CFE01C9FF /* FileIndexing */ = {
 			isa = XCSwiftPackageProductDependency;

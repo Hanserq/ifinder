@@ -63,7 +63,7 @@ struct ClipboardSettingsView: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.clipboard)
         .confirmationDialog(
             "Clear clipboard history?",

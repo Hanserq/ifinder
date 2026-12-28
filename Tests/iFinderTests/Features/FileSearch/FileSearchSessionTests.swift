@@ -8,6 +8,64 @@ extension FileSearchSuite {
     @Suite("Session", .timeLimit(.minutes(1)))
     @MainActor
     struct FileSearchSessionTests {
+        @Test func hiddenRestoreTreesNeverBecomeSearchOrScanRoots() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+            defer { try? fm.removeItem(at: root) }
+            let policy = FileSearchPolicy(
+                scopes: [root.path], ignorePatterns: [], includesHiddenFiles: true, homeDirectory: root)
+            for name in ["PrivateVault", "ContentIndex", ".ifinder-restore-" + UUID().uuidString] {
+                let folder = root.appending(path: name + "/nested")
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                let image = folder.appending(path: "private.jpg")
+                try Data([1]).write(to: image)
+                let direct = FileSearchPolicy(
+                    scopes: [folder.path], ignorePatterns: [], includesHiddenFiles: true, homeDirectory: root)
+                #expect(direct.roots.isEmpty)
+                #expect(!policy.allowsHistory(at: image.path))
+                #expect(NSFWContentScanner.discoverMedia(in: folder).isEmpty)
+                #expect(name.withCString { policy.ignore.excludes(name: $0, length: name.utf8.count, path: { folder.path }) })
+            }
+            let ordinary = root.appending(path: "ordinary.jpg")
+            try Data([2]).write(to: ordinary)
+            let canonical = try #require(ordinary.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath)
+            #expect(NSFWContentScanner.discoverMedia(in: root).map(\.url.path) == [canonical])
+        }
+
+        @Test func recentFilesRequireCurrentScopeAndNeverPersistExcerpts() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+            defer { try? fm.removeItem(at: root) }
+            let a = root.appending(path: "A")
+            let b = root.appending(path: "B")
+            try fm.createDirectory(at: a, withIntermediateDirectories: true)
+            try fm.createDirectory(at: b, withIntermediateDirectories: true)
+            let file = a.appending(path: "note.txt")
+            try Data([1]).write(to: file)
+            let url = root.appending(path: "recent.json")
+            let first = FileSearchPolicy(
+                scopes: [a.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+            let next = FileSearchPolicy(
+                scopes: [b.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+            let history = FileSearchHistoryStore(storageURL: url)
+            history.restrict(to: first)
+            var hit = FileSearchResult(url: file, isDirectory: false, homeDirectory: root)
+            hit.moment = .init(startMS: 0, excerpt: "never save this", source: "Text", lineNumber: 1)
+            history.record(hit)
+            #expect(history.recent().count == 1)
+            #expect(try !String(contentsOf: url, encoding: .utf8).contains("never save this"))
+            let reopened = FileSearchHistoryStore(storageURL: url)
+            reopened.restrict(to: first)
+            #expect(reopened.recent().first?.id == file.path)
+            reopened.restrict(to: next)
+            #expect(reopened.recent().isEmpty)
+            reopened.restrict(to: first)
+            #expect(reopened.recent().isEmpty)
+            reopened.record(hit)
+            reopened.removePrefix(path: a.path)
+            #expect(reopened.recent().isEmpty)
+        }
+
         @Test func exactRootCanPublishBeforeThereIsAnIndexSnapshot() async throws {
             let index = FileIndex()
             let policy = FileSearchPolicy(

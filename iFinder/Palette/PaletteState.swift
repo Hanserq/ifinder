@@ -47,7 +47,15 @@ final class PaletteState {
         didSet { if oldValue != clipboardFilter { restoredRow = nil } }
     }
     var fileSearchFilter: FileSearchFilter = .all
+    var vaultRequestedHidden = false
+    var vaultBatchFolder: String?
     var vaultFolderID: String?
+    func resetVaultNavigation() {
+        vaultRequestedHidden = false
+        vaultBatchFolder = nil
+        vaultFolderID = nil
+        vaultFolderSubpath = ""
+    }
     var vaultFolderSubpath: String = ""
     var fileSearchViewMode: FileSearchViewMode = FileSearchViewMode.load() {
         didSet {
@@ -148,6 +156,7 @@ final class PaletteState {
     }
 
     func prepare(mode: PaletteMode) {
+        resetVaultNavigation()
         isPoppedToRoot = !isVisible && mode == .launcher
         selectedWidget = nil
         backStack.removeAll()

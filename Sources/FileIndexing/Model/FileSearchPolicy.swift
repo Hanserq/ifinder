@@ -42,10 +42,34 @@ public struct FileSearchPolicy: Sendable, Equatable {
         // Not standardized: that drops a leading `/private`, and the crawl compares real paths.
         homePath = homeDirectory.path
         roots = FileSearchScope.roots(for: request.scopes, homeDirectory: homeDirectory)
-        ignore = FileSearchIgnoreList(patterns: request.ignorePatterns, homeDirectory: homeDirectory)
+            .filter { !Self.isInternalStorage($0) }
+        ignore = FileSearchIgnoreList(
+            patterns: request.ignorePatterns + ["PrivateVault", "ContentIndex", ".ifinder-restore-*"], homeDirectory: homeDirectory)
         let visibility = request.includesHiddenFiles ? "hidden" : "visible"
         fingerprint = Self.fnv1a(
-            ([visibility] + roots + ["\0"] + request.ignorePatterns).joined(separator: "\n"))
+            (["protected-storage-v2", visibility] + roots + ["\0"] + request.ignorePatterns).joined(separator: "\n"))
+    }
+
+    public static func isInternalStorage(_ path: String) -> Bool {
+        path.split(separator: "/").contains {
+            $0 == "PrivateVault" || $0 == "ContentIndex" || $0.hasPrefix(".ifinder-restore-")
+        }
+    }
+
+    /// A previous result must still be covered by the current selection and exclusions.
+    public func allowsHistory(at path: String) -> Bool {
+        guard !Self.isInternalStorage(path),
+            let root = roots.first(where: { FileSearchScope.contains($0, path) }) else { return false }
+        var parent = root
+        for entry in path.dropFirst(root.count).split(separator: "/") {
+            let name = String(entry)
+            if !includesHiddenFiles && name.hasPrefix(".") { return false }
+            parent = parent == "/" ? "/" + name : parent + "/" + name
+            if name.withCString({ ignore.excludes(name: $0, length: name.utf8.count, path: { parent }) }) {
+                return false
+            }
+        }
+        return true
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool { lhs.request == rhs.request }

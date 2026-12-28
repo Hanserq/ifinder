@@ -5,10 +5,19 @@ struct AliasField: View {
     let key: String
     let name: String
     @Environment(AliasStore.self) private var aliases
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
     @State private var draft = ""
     @State private var focused = false
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous)
         HStack(spacing: Theme.Spacing.xs) {
             ZStack(alignment: .leading) {
@@ -50,8 +59,11 @@ struct AliasField: View {
         }
         .padding(.horizontal, Theme.Spacing.sm + 1)
         .frame(width: Theme.Size.shortcutRecorder, height: 24)
-        .background(shape.fill(Theme.Colors.cardFill))
-        .overlay(shape.strokeBorder(Theme.Colors.cardStroke, lineWidth: 1))
+        .background(style.controlFill, in: shape)
+        .overlay(
+            shape.strokeBorder(
+                focused ? Color.accentColor : style.hairlineColor,
+                lineWidth: focused ? 1 : style.hairlineWidth))
         .clipShape(shape)
         .accessibilityLabel("Alias for \(name)")
     }

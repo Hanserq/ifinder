@@ -15,15 +15,19 @@ enum HyperKeyConflictScanner {
         }
     }
 
-    static func keyboardTaps() -> [HyperKeyDiagnostics.KeyboardTap] {
+    static func eventTaps() -> [CGEventTapInformation] {
         var count: UInt32 = 0
         guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return [] }
         var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
         guard CGGetEventTapList(count, &taps, &count) == .success else { return [] }
+        return Array(taps.prefix(Int(count)))
+    }
+
+    static func keyboardTaps() -> [HyperKeyDiagnostics.KeyboardTap] {
         let keyboard: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
         var latencies: [String: Float] = [:]
-        for tap in taps.prefix(Int(count))
+        for tap in eventTaps()
         where tap.options == .defaultTap && tap.eventsOfInterest & keyboard != 0
             && tap.tappingProcess != getpid()
         {

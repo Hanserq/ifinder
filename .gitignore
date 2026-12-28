@@ -71,3 +71,8 @@ __pycache__/
 *.zip
 *.tar.gz
 *.swp
+
+# Shared local engineering notes contain machine-specific details
+/AGENT_HANDOVER.md
+/CHECKPOINT.md
+/WORK_LOG.md

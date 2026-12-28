@@ -43,7 +43,7 @@ struct EmojiSettingsView: View {
             }
             .settingsEnabled(settings.emojiEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.emoji)
     }
 }
@@ -88,18 +88,27 @@ private struct EmojiColumnCountPicker: View {
 private struct EmojiColumnCountPreview: View {
     let columns: Int
     let isSelected: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
         EmojiGridDots(columns: columns)
             .fill(isSelected ? Theme.Colors.textTertiary : Theme.Colors.border)
             .background(
-                shape.fill(isSelected ? Theme.Colors.controlSurface : Color.clear)
+                shape.fill(isSelected ? style.controlFill : Color.clear)
             )
             .overlay(
                 shape.strokeBorder(
-                    isSelected ? Theme.Colors.border : Theme.Colors.cardStroke,
-                    lineWidth: Theme.Size.hairline)
+                    isSelected ? Color.accentColor : style.hairlineColor,
+                    lineWidth: isSelected ? 1 : style.hairlineWidth)
             )
             .clipShape(shape)
             .aspectRatio(1, contentMode: .fit)

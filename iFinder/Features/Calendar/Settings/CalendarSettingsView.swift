@@ -35,6 +35,10 @@ struct CalendarSettingsView: View {
                         title: String(localized: "Calendar access is needed"),
                         subtitle: String(localized: "Needed to read events and find join links.")
                     ) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.Colors.warning)
+                            .frame(width: SettingsListMetrics.iconSize)
+                    } trailing: {
                         Button("Allow Calendar Access…") { setCalendarEnabled(true) }
                     }
                 }
@@ -44,6 +48,10 @@ struct CalendarSettingsView: View {
                         title: String(localized: "Calendar access is off"),
                         subtitle: String(localized: "Allow it in Privacy & Security ▸ Calendars.")
                     ) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.Colors.warning)
+                            .frame(width: SettingsListMetrics.iconSize)
+                    } trailing: {
                         Button("Open System Settings…") { Permissions.openCalendarSettings() }
                     }
                 }
@@ -138,7 +146,7 @@ struct CalendarSettingsView: View {
             CalendarPickerSection()
                 .settingsEnabled(settings.calendarEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.calendar)
         .releasesFocusOnOutsideClick()
         // The snapshot reloads only while the feature runs, so a Settings grant lands here.

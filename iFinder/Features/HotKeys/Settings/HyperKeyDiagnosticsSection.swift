@@ -92,7 +92,9 @@ struct HyperKeyDiagnosticsSection: View {
                 Text("Hyper Key Diagnostics")
                 Spacer()
                 Button("Restart Hyper Key", action: restart)
+                    .controlSize(.small)
                 Button("Refresh", action: refresh)
+                    .controlSize(.small)
             }
         }
     }

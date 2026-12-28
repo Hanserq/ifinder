@@ -55,6 +55,8 @@ enum Theme {
         /// A pill holding a square thumbnail; a full capsule fights the thumbnail's own corners.
         static let attachmentChip: CGFloat = 8
         static let card: CGFloat = 10
+        static let settingsCard: CGFloat = 12
+        static let settingsPill: CGFloat = 6
         static let codeBlock: CGFloat = 14
         /// A window-to-be in the room preview, rounded like a real window rather than a row.
         static let roomCard: CGFloat = 16
@@ -153,6 +155,7 @@ enum Theme {
         /// Hit target for a chat message footer glyph; its caption symbol floats inside it.
         static let chatMessageAction: CGFloat = 16
         static let hairline: CGFloat = 1
+        static let settingsHairline: CGFloat = 0.5
         static let markdownListMarker: CGFloat = 20
         static let markdownQuoteBar: CGFloat = 2
         static let contextRingStroke: CGFloat = 2
@@ -346,6 +349,7 @@ enum Theme {
         static let copyFeedback: TimeInterval = 1.2
         static let chatFooter: TimeInterval = 0.12
         static let settingsReveal: TimeInterval = 0.28
+        static let settingsTabFade: TimeInterval = 0.16
         static let settingsFlash: TimeInterval = 2.0
         static let settingsFlashOut: TimeInterval = 0.6
         static let roomGlide: TimeInterval = 0.32

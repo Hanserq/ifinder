@@ -39,16 +39,24 @@ struct NavigationSettingsView: View {
                     subtitle: String(localized: "Their menus are never searched."),
                     anchor: .navigationMenuSearch
                 ) {
-                    EmptyView()
+                    if !settings.menuSearchDisabledApps.isEmpty {
+                        SettingsStatusBadge(
+                            title: String(settings.menuSearchDisabledApps.count),
+                            tint: .secondary,
+                            monospaced: true
+                        )
+                        .accessibilityHidden(true)
+                    }
                 }
 
                 DisabledApplicationsList(bundleIDs: $settings.menuSearchDisabledApps)
             } header: {
                 SettingsSectionHeader(.navigationMenuSearch)
+                    .settingsSectionHeader()
             }
             .settingsEnabled(settings.navigationEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.navigation)
     }
 }

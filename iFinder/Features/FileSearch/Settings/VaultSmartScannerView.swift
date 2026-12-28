@@ -4,18 +4,34 @@ import SwiftUI
 /// Local folder scanner and optional NSFW model download panel inside Private Vault.
 /// Never auto-moves files: always presents blurred candidates for explicit review and approval.
 struct VaultSmartScannerView: View {
+    let reviewMove: (VaultImportRequest) -> Void
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     @AppStorage("vaultScannerBlurPreviews") private var blurPreviews = true
 
     @State private var selectedFolderPath = ""
     @State private var selectedEngine: NSFWScanEngine = .embeddingGemma2
     @State private var sensitivity: Double = 0.50
     @State private var selectedPaths: Set<String> = []
+    @State private var batchName = ""
+    @State private var batchError: String?
     @State private var destinationVault: PrivateVaultService.VaultKind = .hidden
 
     private var scanner: NSFWContentScanner.Status { mainApp.status.vaultScanner }
     private var models: NSFWModelManager.Status { mainApp.status.nsfwModels }
     private var vault: PrivateVaultService.Status { mainApp.status.privateVault }
+    private var importStatus: VaultImportCoordinator.Progress? { mainApp.status.vaultImport }
+    private var moving: Bool { importStatus?.isRunning == true }
+    private var surfaceStyle: SettingsSurfaceStyle {
+        SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
+    }
 
     var body: some View {
         ScrollView {
@@ -26,6 +42,9 @@ struct VaultSmartScannerView: View {
             }
             .padding(18)
         }
+        .disabled(moving)
+        .onAppear { selectedFolderPath = scanner.targetFolderPath }
+        .onChange(of: scanner.scanID) { _, _ in selectedPaths = [] }
         .onChange(of: scanner.candidates) { _, updated in
             let valid = Set(updated.map(\.path))
             selectedPaths = selectedPaths.intersection(valid)
@@ -33,10 +52,17 @@ struct VaultSmartScannerView: View {
     }
 
     private var scannerControlsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Scan Folder for Sensitive Media", systemImage: "viewfinder")
-                    .font(.headline)
+        let style = surfaceStyle
+        return VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(spacing: Theme.Spacing.md) {
+                SettingsSymbolTile(symbol: "viewfinder", tint: .indigo)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: "Scan Folder for Sensitive Media")
+                        .font(.headline)
+                    Text("Scans up to 2,000 local images and videos. Nothing moves until you confirm.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button {
                     blurPreviews.toggle()
@@ -44,9 +70,10 @@ struct VaultSmartScannerView: View {
                     Label(blurPreviews ? "Blurred" : "Visible", systemImage: blurPreviews ? "eye.slash" : "eye")
                 }
                 .controlSize(.small)
+                .accessibilityLabel(blurPreviews ? "Show scan preview thumbnails" : "Blur scan preview thumbnails")
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.sm) {
                 Text(
                     verbatim: selectedFolderPath.isEmpty
                         ? "Choose a folder of photos or videos to scan locally."
@@ -57,26 +84,37 @@ struct VaultSmartScannerView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Choose Folder…") { pickFolder() }
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(style.controlFill))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
+                Button("Choose Folder…") { pickFolder() }.disabled(scanner.isScanning)
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: Theme.Spacing.lg) {
                 Picker("Model", selection: $selectedEngine) {
                     ForEach(NSFWScanEngine.allCases) { engine in
                         Text(verbatim: engineLabel(engine)).tag(engine)
                     }
                 }
                 .frame(maxWidth: 320)
+                .disabled(scanner.isScanning)
 
                 HStack(spacing: 6) {
                     Text(verbatim: "Sensitivity")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Slider(value: $sensitivity, in: 0.20...0.85)
+                        .disabled(scanner.isScanning)
                         .frame(width: 120)
-                    Text(verbatim: "\(Int((sensitivity * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 34, alignment: .trailing)
+                        .accessibilityLabel("Scan sensitivity")
+                    SettingsStatusBadge(
+                        title: "\(Int((sensitivity * 100).rounded()))%",
+                        monospaced: true)
                 }
 
                 Spacer()
@@ -101,6 +139,7 @@ struct VaultSmartScannerView: View {
                     ProgressView(
                         value: scanner.totalCount > 0 ? Double(scanner.scannedCount) : nil,
                         total: Double(max(1, scanner.totalCount)))
+                        .progressViewStyle(.linear)
                     Text(
                         verbatim:
                             "Scanning \(scanner.scannedCount.formatted()) / \(scanner.totalCount.formatted()) · \(scanner.currentFileName ?? "")"
@@ -114,52 +153,76 @@ struct VaultSmartScannerView: View {
             }
 
             if let error = scanner.lastError {
-                Text(verbatim: error)
+                Label {
+                    Text(verbatim: error)
+                        .font(.caption)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                }
+                .foregroundStyle(.orange)
+            } else if !scanner.isScanning, scanner.scannedCount > 0 {
+                Text(verbatim: "Reviewed \(scanner.scannedCount.formatted()) files. \(scanner.candidates.isEmpty ? "No suggestions left to review." : "Check each suggestion before moving it.")")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.35)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+        .padding(16)
+        .settingsCardSurface(cornerRadius: Theme.Radius.settingsCard)
     }
 
     @ViewBuilder
     private var reviewResultsSection: some View {
         if !scanner.candidates.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Text(verbatim: "Review Candidates (\(scanner.candidates.count.formatted()))")
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Text(verbatim: "Review suggestions (\(scanner.candidates.count.formatted()))")
                         .font(.headline)
+                        .monospacedDigit()
+                    if !selectedPaths.isEmpty {
+                        SettingsStatusBadge(
+                            title: "\(selectedPaths.count.formatted()) selected",
+                            tint: .accentColor,
+                            monospaced: true)
+                    }
+                    Spacer()
                     Button("Select All") {
                         selectedPaths = Set(scanner.candidates.map(\.path))
                     }
-                    .controlSize(.small)
-                    Button("Clear Selection") {
-                        selectedPaths.removeAll()
-                    }
-                    .controlSize(.small)
-                    Spacer()
-                    Picker("Move to", selection: $destinationVault) {
-                        Text(verbatim: "Private Vault").tag(PrivateVaultService.VaultKind.standard)
-                        if vault.hiddenVaultRevealed || vault.viewingHiddenVault {
-                            Text(verbatim: "Hidden Vault").tag(PrivateVaultService.VaultKind.hidden)
-                        }
-                    }
-                    .frame(width: 210)
-                    Button("Move Selected (\(selectedPaths.count.formatted()))") {
-                        let target: PrivateVaultService.VaultKind =
-                            (vault.hiddenVaultRevealed || vault.viewingHiddenVault)
-                            ? destinationVault
-                            : .standard
-                        mainApp.send(.moveScanCandidatesToVault(Array(selectedPaths), targetVault: target))
-                        selectedPaths.removeAll()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selectedPaths.isEmpty)
+                    Button("Clear Selection") { selectedPaths.removeAll() }
+                        .disabled(selectedPaths.isEmpty)
                 }
+                .controlSize(.small)
+
+                if let progress = importStatus, !progress.isRunning, progress.moved < progress.total {
+                    HStack(alignment: .top, spacing: Theme.Spacing.sm) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(
+                                verbatim: "Moved \(progress.moved.formatted()) of \(progress.total.formatted()). \(progress.remaining.formatted()) unmoved item\(progress.remaining == 1 ? "" : "s") stayed below for review."
+                            )
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            if let error = progress.error {
+                                Text(verbatim: error)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.orange.opacity(surfaceStyle.isDark ? 0.12 : 0.08)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(surfaceStyle.highContrast ? 0.65 : 0.28), lineWidth: surfaceStyle.hairlineWidth))
+                }
+
+                moveControls
 
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 170, maximum: 220), spacing: 12, alignment: .top)],
@@ -167,9 +230,11 @@ struct VaultSmartScannerView: View {
                     spacing: 12
                 ) {
                     ForEach(scanner.candidates) { candidate in
+                        let failed = importStatus.map { !$0.isRunning && $0.failedPath == candidate.path } ?? false
                         ScanCandidateCard(
                             candidate: candidate,
                             selected: selectedPaths.contains(candidate.path),
+                            failed: failed,
                             blurred: blurPreviews,
                             onToggle: {
                                 if selectedPaths.contains(candidate.path) {
@@ -184,8 +249,63 @@ struct VaultSmartScannerView: View {
         }
     }
 
-    private var modelsSection: some View {
+    private var moveControls: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Picker("Destination", selection: $destinationVault) {
+                    Text("Hidden Vault").tag(PrivateVaultService.VaultKind.hidden)
+                    Text("Private Vault").tag(PrivateVaultService.VaultKind.standard)
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                Spacer()
+                Button("Move Selected (\(selectedPaths.count.formatted()))…") {
+                    reviewSelection()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    scanner.isScanning || selectedPaths.isEmpty || vault.pendingRecoveryCode != nil
+                        || vault.migrationProgress != nil)
+            }
+            HStack(spacing: 10) {
+                Image(systemName: "folder.badge.plus").foregroundStyle(.secondary)
+                TextField("Folder name (optional)", text: $batchName)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: batchName) { _, _ in batchError = nil }
+                Button("Use Today") {
+                    batchName = Date.now.formatted(.dateTime.day().month(.wide))
+                }
+                .controlSize(.small)
+            }
+            if let batchError {
+                Text(verbatim: batchError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text("Use a name like “27 December” to group these files. The same name adds to the existing folder. Each file keeps its own restore location.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .settingsCardSurface(cornerRadius: Theme.Radius.settingsCard)
+    }
+
+    private func reviewSelection() {
+        guard let scanID = scanner.scanID, !scanner.isScanning, !moving else { return }
+        let paths = scanner.candidates.map(\.path).filter(selectedPaths.contains)
+        guard !paths.isEmpty else { return }
+        do {
+            let folder = try PrivateVaultService.normalizedBatchFolder(batchName)
+            batchName = folder ?? ""
+            reviewMove(VaultImportRequest(paths: paths, target: destinationVault, batchFolder: folder, scanID: scanID))
+        } catch {
+            batchError = error.localizedDescription
+        }
+    }
+
+    private var modelsSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack {
                 Text(verbatim: "Optional Local NSFW Models")
                     .font(.headline)
@@ -193,40 +313,42 @@ struct VaultSmartScannerView: View {
                 Button("Refresh") { mainApp.send(.refreshNSFWModels) }
                     .controlSize(.small)
             }
-            Text(
-                verbatim: "EmbeddingGemma 2 Zero-Shot works immediately using your installed 865 MB model (videos & photos, including nudity, explicit, and kissing scenes). Dedicated models download locally into Application Support/Models/ only when you click Download."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            Text("Smart Scanner uses local models. Choose EmbeddingGemma 2 if installed, or download a dedicated model. Suggestions can be wrong.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
-            ForEach(NSFWModelID.allCases) { model in
-                modelRow(model)
+            VStack(spacing: 0) {
+                ForEach(Array(NSFWModelID.allCases.enumerated()), id: \.element.id) { index, model in
+                    if index > 0 { SettingsHairline() }
+                    modelRow(model)
+                }
             }
 
             if let error = models.lastError {
-                Text(verbatim: error)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                Label {
+                    Text(verbatim: error)
+                        .font(.caption)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                }
+                .foregroundStyle(.orange)
             }
 
-            Text(
-                verbatim: "To run a downloaded ONNX/Safetensors model natively on Apple Silicon Neural Engine without Python, run: Scripts/convert_nsfw_to_coreml.py <model-id>"
-            )
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            Text("Some models need a compatible Core ML conversion or the local ONNX helper before scanning.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.25)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+        .padding(16)
+        .settingsCardSurface(cornerRadius: Theme.Radius.settingsCard)
     }
 
     private func modelRow(_ model: NSFWModelID) -> some View {
         let isInstalled = models.installed.contains(model)
         let isCoreML = models.coreMLReady.contains(model)
+        let isONNX = models.onnxReady.contains(model)
         let isDownloading = models.downloading == model
-        return HStack(spacing: 12) {
+        return HStack(spacing: Theme.Spacing.md) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: model.displayName)
                     .font(.subheadline.weight(.medium))
@@ -235,6 +357,7 @@ struct VaultSmartScannerView: View {
                     .foregroundStyle(.secondary)
                 if isDownloading {
                     ProgressView(value: models.progressFraction)
+                        .progressViewStyle(.linear)
                         .frame(maxWidth: 260)
                     Text(
                         verbatim:
@@ -249,14 +372,19 @@ struct VaultSmartScannerView: View {
                 Button("Cancel") { mainApp.send(.cancelNSFWModelDownload) }
                     .controlSize(.small)
             } else if isInstalled {
-                let isReady = isCoreML || models.onnxReady.contains(model)
+                let isReady = isCoreML || isONNX
                 let labelText = isCoreML
-                    ? "Core ML Ready"
-                    : (models.onnxReady.contains(model) ? "Ready (ONNX)" : "Downloaded")
-                Label(labelText, systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(isReady ? .green : .secondary)
-                Button("Remove") { mainApp.send(.removeNSFWModel(model)) }
+                    ? "Present (Core ML)"
+                    : (isONNX ? "Present (ONNX)" : "Present · size only")
+                let helpText = isReady
+                    ? "Detected by file presence in Settings; not digest-verified."
+                    : "Detected by file size on disk. Core ML conversion or ONNX helper is required before scanning."
+                SettingsStatusBadge(
+                    title: labelText,
+                    systemImage: isReady ? "checkmark.circle" : "doc.badge.gearshape",
+                    tint: isReady ? .green : .secondary)
+                    .help(helpText)
+                Button("Remove", role: .destructive) { mainApp.send(.removeNSFWModel(model)) }
                     .controlSize(.small)
             } else {
                 Button("Download") { mainApp.send(.downloadNSFWModel(model)) }
@@ -264,7 +392,7 @@ struct VaultSmartScannerView: View {
                     .disabled(models.downloading != nil)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 8)
     }
 
     private func engineLabel(_ engine: NSFWScanEngine) -> String {
@@ -289,20 +417,39 @@ struct VaultSmartScannerView: View {
         panel.prompt = "Select Folder"
         NSApp.activate()
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        if url.path != selectedFolderPath {
+            selectedPaths.removeAll()
+            mainApp.send(.clearVaultScanResults)
+        }
         selectedFolderPath = url.path
     }
 }
 
 private struct ScanCandidateCard: View {
     @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var glassDepth = LauncherGlassStyle.defaultDepth
     let candidate: NSFWContentScanner.Candidate
     let selected: Bool
+    let failed: Bool
     let blurred: Bool
     let onToggle: () -> Void
 
     @State private var thumbnail: NSImage?
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: colorScheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: glassDepth)
+        let borderColor: Color = failed ? .orange : (selected ? .accentColor : style.cardStroke)
+        let borderWidth: CGFloat = (failed || selected) ? 1.5 : style.hairlineWidth
+        let fillColor: Color = failed
+            ? Color.orange.opacity(style.isDark ? 0.14 : 0.09)
+            : (selected ? Color.accentColor.opacity(style.isDark ? 0.18 : 0.13) : style.cardFill)
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topLeading) {
                 Color.clear
@@ -327,14 +474,25 @@ private struct ScanCandidateCard: View {
                     }
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
 
-                HStack {
+                HStack(spacing: 4) {
                     Text(verbatim: candidate.category)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(.pink.opacity(0.85), in: Capsule())
+                    if failed {
+                        Text(verbatim: "Check")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.orange.opacity(0.92), in: Capsule())
+                    }
                     Spacer()
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 18))
@@ -369,20 +527,25 @@ private struct ScanCandidateCard: View {
         }
         .padding(8)
         .frame(minWidth: 0, maxWidth: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 0.5))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(fillColor))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(borderColor, lineWidth: borderWidth))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggle)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(
+            failed
+                ? (selected ? "Needs attention, Selected" : "Needs attention, Not selected")
+                : (selected ? "Selected" : "Not selected")
+        )
+        .accessibilityAction { onToggle() }
         .task(id: candidate.path) {
             guard let data = await mainApp.fetchScanCandidateThumbnail(
                 path: candidate.path,
                 isVideo: candidate.isVideo,
                 timestampMS: candidate.timestampMS),
+                !Task.isCancelled, mainApp.status.privateVault.isUnlocked,
                 let decoded = NSImage(data: data)
             else { return }
             thumbnail = decoded

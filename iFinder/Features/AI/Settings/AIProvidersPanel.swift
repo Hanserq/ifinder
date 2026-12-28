@@ -579,7 +579,8 @@ struct AIProvidersPanel: View {
             LabeledContent("API key") {
                 Text(keyStatus(connection))
                     .foregroundStyle(
-                        keyIsMissing(connection) ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        keyIsMissing(connection)
+                            ? AnyShapeStyle(Theme.Colors.warning) : AnyShapeStyle(.secondary))
             }
             if connectionsWithHeaders.contains(connection.id) {
                 LabeledContent("Request headers") {
@@ -900,9 +901,19 @@ private struct ProviderModel: Identifiable {
 private struct AIProviderTile: View {
     let icon: PopoverMenuIcon
     var size = Theme.Size.settingsSidebarGlyph + Theme.Spacing.xs * 2
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
         let scale = size / (Theme.Size.settingsSidebarGlyph + Theme.Spacing.xs * 2)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.thumbnail * scale, style: .continuous)
         glyph
             .frame(
                 width: Theme.Size.settingsSidebarGlyph * scale,
@@ -910,11 +921,8 @@ private struct AIProviderTile: View {
             )
             .foregroundStyle(.primary)
             .padding(Theme.Spacing.xs * scale)
-            .background(
-                Theme.Colors.controlSurface,
-                in: RoundedRectangle(
-                    cornerRadius: Theme.Radius.thumbnail * scale, style: .continuous)
-            )
+            .background(style.controlFill, in: shape)
+            .overlay(shape.strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
             .accessibilityHidden(true)
     }
 

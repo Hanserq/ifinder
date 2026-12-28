@@ -195,10 +195,10 @@ final class FileIndexer {
     }
 
     private func loseAccess() {
+        status = .needsAccess
         resetIndex()
         usingPerRootAccess = false
         removeSnapshot()
-        status = .needsAccess
     }
 
     private func removeSnapshot() {

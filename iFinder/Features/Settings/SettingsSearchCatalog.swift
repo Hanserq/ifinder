@@ -131,6 +131,11 @@ enum SettingsSearchCatalog {
             .generalGeneral, "Show in menu bar",
             keywords: ["menubar", "status item", "icon", "hide"]),
         .init(
+            .generalGeneral, "Show suggestions",
+            keywords: [
+                "frequent", "recent activity", "recommended", "empty", "root search", "launcher", "option space"
+            ]),
+        .init(
             .generalGeneral, "Pop to Root Search",
             keywords: ["reset", "timeout", "back"]),
         .init(
@@ -181,9 +186,6 @@ enum SettingsSearchCatalog {
         .init(
             .generalCalculator, "Number format",
             keywords: ["decimal", "comma", "separator", "locale", "region", "thousands"]),
-        .init(
-            .generalSearch, "Show suggestions",
-            keywords: ["frequent", "recent", "recommended", "empty", "root search"]),
         .init(
             .generalSearch, "Search sensitivity",
             keywords: ["fuzzy", "strict", "loose", "matching", "typo", "root search"]),
@@ -301,7 +303,9 @@ enum SettingsSearchCatalog {
     private static let ai: [SettingsSearchEntry] = [
         .init(
             pane: .ai, keywords: ["chat", "quick ai", "llm", "model", "openai", "anthropic"]),
-        .init(.aiAI, "Enable AI", keywords: ["chat", "llm"]),
+        .init(
+            .aiAI, "Enable AI",
+            keywords: ["chat", "llm", "apple intelligence", "on device", "local", "ask", "question", "tab"]),
         .init(
             .aiProviders, "Providers",
             keywords: [

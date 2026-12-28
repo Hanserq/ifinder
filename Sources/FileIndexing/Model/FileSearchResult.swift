@@ -25,6 +25,7 @@ public struct FileSearchResult: Identifiable, Equatable, Sendable {
         public var isVideoMoment: Bool {
             pageNumber == nil && lineNumber == nil
                 && source != ContentSourceKind.imageOCR.displayLabel
+                && source != ContentSourceKind.imageSemantic.displayLabel
                 && source != ContentSourceKind.text.displayLabel
                 && source != ContentSourceKind.code.displayLabel
         }
@@ -39,6 +40,7 @@ public struct FileSearchResult: Identifiable, Equatable, Sendable {
             if let pageNumber { return "p. \(pageNumber)" }
             if let lineNumber { return "L\(lineNumber)" }
             if source == ContentSourceKind.imageOCR.displayLabel { return "OCR" }
+            if source == ContentSourceKind.imageSemantic.displayLabel { return "Visual" }
             return timestamp
         }
 
@@ -46,18 +48,28 @@ public struct FileSearchResult: Identifiable, Equatable, Sendable {
             if pageNumber != nil { return "doc.text" }
             if lineNumber != nil { return "text.alignleft" }
             if source == ContentSourceKind.imageOCR.displayLabel { return "text.viewfinder" }
+            if source == ContentSourceKind.imageSemantic.displayLabel { return "photo" }
             return "play.fill"
         }
 
         public var actionLabel: String {
             if pageNumber != nil { return "Open Page" }
-            if isVideoMoment { return "Open Video" }
+            if isVideoMoment { return "Play Scene" }
             return "Open File"
         }
     }
 
     /// Query-specific. Favorites still refer to the underlying file alone.
     public var moment: Moment?
+    public var additionalMoments: [Moment] = []
+
+    public func selecting(_ target: Moment) -> Self {
+        var copy = self
+        copy.moment = target
+        copy.additionalMoments = ([moment].compactMap { $0 } + additionalMoments)
+            .filter { $0.startMS != target.startMS }.sorted { $0.startMS < $1.startMS }
+        return copy
+    }
     public let id: String
     public let url: URL
     public let name: String

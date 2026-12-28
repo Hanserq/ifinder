@@ -24,8 +24,19 @@ struct WindowLayoutsSection: View {
             }
 
             if results.isEmpty {
-                Text(emptyMessage)
-                    .foregroundStyle(.secondary)
+                if store.layouts.isEmpty {
+                    SettingsEmptyState(
+                        systemImage: WindowLayout.sfSymbol,
+                        title: "Save an arrangement, then restore it with one shortcut.",
+                        tint: SettingsTab.windowManagement.tint)
+                        .multilineTextAlignment(.center)
+                } else {
+                    SettingsEmptyState(
+                        systemImage: "magnifyingglass",
+                        title: "No layout matches “\(query)”.",
+                        tint: .gray)
+                        .multilineTextAlignment(.center)
+                }
             } else {
                 ForEach(results) { layout in
                     WindowLayoutSettingsRow(
@@ -55,12 +66,6 @@ struct WindowLayoutsSection: View {
         guard !query.isEmpty else { return store.layouts }
         return store.layouts.filter { $0.name.localizedCaseInsensitiveContains(query) }
     }
-
-    private var emptyMessage: String {
-        store.layouts.isEmpty
-            ? String(localized: "Save an arrangement, then restore it with one shortcut.")
-            : String(localized: "No layout matches “\(query)”.")
-    }
 }
 
 private struct WindowLayoutSettingsRow: View {
@@ -88,6 +93,8 @@ private struct WindowLayoutSettingsRow: View {
                 mainApp.send(.runWindowLayout(layout.id))
             } label: {
                 Image(systemName: "play")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Run this layout")
@@ -95,6 +102,8 @@ private struct WindowLayoutSettingsRow: View {
 
             Button(action: onEdit) {
                 Image(systemName: "pencil")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Edit")
@@ -104,6 +113,8 @@ private struct WindowLayoutSettingsRow: View {
                 core.windowLayoutCoordinator.duplicateWindowLayout(id: layout.id)
             } label: {
                 Image(systemName: "plus.square.on.square")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Duplicate")
@@ -112,6 +123,8 @@ private struct WindowLayoutSettingsRow: View {
             Button(action: onDelete) {
                 Image(systemName: "trash")
                     .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete")

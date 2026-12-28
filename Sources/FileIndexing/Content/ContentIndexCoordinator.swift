@@ -24,18 +24,48 @@ public actor ContentIndexCoordinator {
         }
     }
 
+    public struct SystemState: Sendable, Equatable {
+        public var isLowPowerModeEnabled: Bool
+        public var thermalState: ProcessInfo.ThermalState
+        public var isOnACPower: Bool
+
+        public init(
+            isLowPowerModeEnabled: Bool = false,
+            thermalState: ProcessInfo.ThermalState = .nominal,
+            isOnACPower: Bool = true
+        ) {
+            self.isLowPowerModeEnabled = isLowPowerModeEnabled
+            self.thermalState = thermalState
+            self.isOnACPower = isOnACPower
+        }
+    }
+
+    public static let maxQueuedFolders = 4_096
+
     public let store: ContentIndexStore
     public let configuration: Configuration
+    private let systemStateProvider: (@Sendable () -> SystemState)?
     private var paused = false
     private var revision = 0
     private var activePolicy: FileSearchPolicy?
+    private var queuedFolders: Set<String> = []
+    private var queuedOverflow = false
 
-    public init(store: ContentIndexStore, configuration: Configuration = .default) {
+    public init(
+        store: ContentIndexStore,
+        configuration: Configuration = .default,
+        systemStateProvider: (@Sendable () -> SystemState)? = nil
+    ) {
         self.store = store
         self.configuration = configuration
+        self.systemStateProvider = systemStateProvider
     }
 
     public func isPaused() -> Bool { paused }
+
+    public func queuedFolderCount() -> Int { queuedFolders.count }
+
+    public func hasQueuedFolderOverflow() -> Bool { queuedOverflow }
 
     public func setPaused(_ value: Bool) async {
         paused = value
@@ -51,8 +81,18 @@ public actor ContentIndexCoordinator {
         revision &+= 1
         activePolicy = policy
         guard let policy else {
+            queuedFolders.removeAll()
+            queuedOverflow = false
             try? await store.clear()
             return
+        }
+        if !queuedFolders.isEmpty {
+            let roots = ContentIndexStore.canonicalRoots(of: policy)
+            queuedFolders = queuedFolders.filter { rawFolder in
+                let folder = Self.canonicalFolder(rawFolder)
+                return roots.contains(where: { FileSearchScope.contains($0, folder) })
+                    || policy.roots.contains(where: { FileSearchScope.contains($0, folder) })
+            }
         }
         try? await store.setPolicyFingerprint(policy.fingerprint)
         _ = try? await store.purgeOutOfPolicy(policy)
@@ -60,6 +100,8 @@ public actor ContentIndexCoordinator {
 
     public func purgeAll() async {
         revision &+= 1
+        queuedFolders.removeAll()
+        queuedOverflow = false
         try? await store.clear()
     }
 
@@ -97,10 +139,19 @@ public actor ContentIndexCoordinator {
     }
 
     public func throttleReason(allowBattery: Bool = false) -> ThrottleReason? {
-        let info = ProcessInfo.processInfo
-        if info.isLowPowerModeEnabled { return .lowPowerMode }
-        if info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { return .thermal }
-        if !allowBattery && !isOnACPower() { return .onBattery }
+        let state: SystemState
+        if let systemStateProvider {
+            state = systemStateProvider()
+        } else {
+            let info = ProcessInfo.processInfo
+            state = SystemState(
+                isLowPowerModeEnabled: info.isLowPowerModeEnabled,
+                thermalState: info.thermalState,
+                isOnACPower: isOnACPower())
+        }
+        if state.isLowPowerModeEnabled { return .lowPowerMode }
+        if state.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { return .thermal }
+        if !allowBattery && !state.isOnACPower { return .onBattery }
         return nil
     }
 
@@ -116,6 +167,8 @@ public actor ContentIndexCoordinator {
         policy: FileSearchPolicy,
         respectThrottle: Bool = true,
         allowBattery: Bool = false,
+        embeddingProvider: ContentEmbeddingProvider? = nil,
+        processAllBatches: Bool = false,
         onProgress: (@Sendable (_ done: Int, _ total: Int, _ currentName: String?) -> Void)? = nil
     ) async -> ContentIndexStats {
         let ticket = revision
@@ -125,94 +178,149 @@ public actor ContentIndexCoordinator {
         guard !policy.roots.isEmpty, !paused else { return await stats() }
         if respectThrottle && shouldThrottle(allowBattery: allowBattery) { return await stats() }
 
-        let candidates = discoverCandidates(for: policy, limit: configuration.maxCandidates)
-        let total = min(candidates.count, configuration.maxFilesPerPass)
+        let vectorized = await vectorizedPaths(embeddingProvider)
+        guard revision == ticket, !Task.isCancelled else { return await stats() }
+        let candidates = discoverCandidates(for: policy, limit: processAllBatches ? Int.max : configuration.maxCandidates)
+        let total = processAllBatches ? candidates.count : min(candidates.count, configuration.maxFilesPerPass)
         var processed = 0
-        var inspected = 0
-
-        for candidate in candidates {
-            if Task.isCancelled || paused || revision != ticket { break }
-            if respectThrottle && shouldThrottle(allowBattery: allowBattery) { break }
-            if processed >= configuration.maxFilesPerPass { break }
-            inspected += 1
-
-            let url = URL(filePath: candidate.path, directoryHint: .notDirectory)
-            guard let identity = ContentFileIdentity.read(at: url) else {
-                try? await store.recordState(
-                    path: candidate.path, identity: nil, rootScope: candidate.rootScope,
-                    policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                    state: .skipped, skipReason: .dataless)
-                continue
+        var stoppedEarly = false
+        for (offset, candidate) in candidates.enumerated() {
+            if Task.isCancelled || paused || revision != ticket {
+                stoppedEarly = true
+                break
             }
-
-            if (try? await store.relocateIfUnchanged(
-                to: candidate.path, identity: identity, rootScope: candidate.rootScope)) == true
-            {
-                continue
+            if respectThrottle && shouldThrottle(allowBattery: allowBattery) {
+                stoppedEarly = true
+                break
             }
-
-            let needs = (try? await store.needsIndexing(
-                path: candidate.path, identity: identity,
-                policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version)) ?? true
-            guard needs else { continue }
-
-            onProgress?(processed, max(total, processed + 1), url.lastPathComponent)
-
-            // Mark pending first so an interrupted run retries cleanly on next pass.
-            try? await store.recordState(
-                path: candidate.path, identity: identity, rootScope: candidate.rootScope,
-                policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                state: .pending)
-
-            let outcome = await ContentExtractor.extract(
-                url: url, identity: identity, configuration: configuration.extractor)
-            if Task.isCancelled || revision != ticket { break }
-
-            // Re-verify file identity and active policy before publishing derived chunks.
-            guard activePolicy?.fingerprint == policy.fingerprint,
-                let after = ContentFileIdentity.read(at: url), after == identity
-            else {
-                try? await store.purgeFile(at: candidate.path)
-                continue
-            }
-
-            switch outcome {
-            case .extracted(let chunks):
-                try? await store.replaceChunks(
-                    path: candidate.path, identity: after, rootScope: candidate.rootScope,
-                    policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                    chunks: chunks)
-            case .skipped(let reason):
-                try? await store.recordState(
-                    path: candidate.path, identity: after, rootScope: candidate.rootScope,
-                    policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                    state: .skipped, skipReason: reason)
-            case .failed(let message):
-                if message == "cancelled" {
-                    try? await store.recordState(
-                        path: candidate.path, identity: after, rootScope: candidate.rootScope,
-                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                        state: .pending)
-                } else {
-                    try? await store.recordState(
-                        path: candidate.path, identity: after, rootScope: candidate.rootScope,
-                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                        state: .failed, failureReason: message)
+            if processed >= configuration.maxFilesPerPass {
+                guard processAllBatches else {
+                    stoppedEarly = true
+                    break
                 }
+                processed = 0
+                await Task.yield()
             }
-            processed += 1
-            onProgress?(processed, max(total, processed), nil)
-            await Task.yield()
+            if await process(
+                candidate, policy: policy, ticket: ticket, provider: embeddingProvider,
+                hasVectors: vectorized.contains(candidate.path),
+                willExtract: { name in onProgress?(processAllBatches ? offset : processed, total, name) })
+            {
+                processed += 1
+                onProgress?(processAllBatches ? offset + 1 : processed, total, nil)
+                await Task.yield()
+            }
+        }
+        if !stoppedEarly && processAllBatches {
+            queuedFolders.removeAll()
+            queuedOverflow = false
         }
         return await stats()
+    }
+
+    private func vectorizedPaths(_ provider: ContentEmbeddingProvider?) async -> Set<String> {
+        guard let provider else { return [] }
+        return (try? await store.indexedPathsWithVectors(
+            modelRevision: provider.modelRevision, preprocessingVersion: provider.preprocessingVersion)) ?? []
+    }
+
+    /// One extraction path for first runs, rescans and FSEvents. Text survives an unavailable
+    /// model. A photo with no readable words can still have a searchable visual vector.
+    private func process(
+        _ candidate: Candidate, policy: FileSearchPolicy, ticket: Int,
+        provider: ContentEmbeddingProvider?, hasVectors: Bool, willExtract: (String) -> Void
+    ) async -> Bool {
+        let path = candidate.path
+        let url = URL(filePath: path, directoryHint: .notDirectory)
+        guard let kind = ContentExtractor.sourceKind(for: url),
+            !ContentExtractor.isProtected(path, prefixes: store.protectedPrefixes),
+            let identity = ContentFileIdentity.read(at: url)
+        else { return false }
+
+        let relocated = await relocateIfUnchanged(to: path, identity: identity, rootScope: candidate.rootScope)
+        let needsContent = await needsIndexing(path: path, identity: identity, policy: policy)
+        let effectiveHasVectors: Bool
+        if let provider, relocated {
+            effectiveHasVectors = (try? await store.hasVectors(
+                path: path,
+                modelRevision: provider.modelRevision,
+                preprocessingVersion: provider.preprocessingVersion)) ?? false
+        } else {
+            effectiveHasVectors = hasVectors
+        }
+        let needsVectors = provider != nil && !effectiveHasVectors
+        guard needsContent || needsVectors, revision == ticket, !Task.isCancelled, !paused else { return false }
+        willExtract(url.lastPathComponent)
+        if needsContent {
+            try? await store.recordState(
+                path: path, identity: identity, rootScope: candidate.rootScope,
+                policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version, state: .pending)
+        }
+        let outcome: ContentExtractor.Outcome
+        if !needsContent && kind == .imageOCR {
+            // Image OCR is already indexed and the embedding provider reads the image directly.
+            outcome = .skipped(.empty)
+        } else {
+            outcome = await ContentExtractor.extract(
+                url: url, identity: identity, configuration: configuration.extractor)
+        }
+        guard !Task.isCancelled, revision == ticket, !paused else { return false }
+        var chunks: [ContentChunk] = []
+        if case .extracted(let extracted) = outcome { chunks = extracted }
+        let permitsVisual = kind == .imageOCR && outcome == .skipped(.empty)
+        var embeddings: [ContentEmbeddingRecord] = []
+        if let provider, !chunks.isEmpty || permitsVisual {
+            embeddings = (try? await provider.generate(url, chunks)) ?? []
+        }
+
+        guard !Task.isCancelled, revision == ticket, !paused,
+            activePolicy?.fingerprint == policy.fingerprint else { return false }
+        guard ContentFileIdentity.read(at: url) == identity else {
+            try? await store.purgeFile(at: path)
+            return false
+        }
+        if !chunks.isEmpty || !embeddings.isEmpty {
+            do {
+                if needsContent && !chunks.isEmpty {
+                    try await store.replaceChunks(
+                        path: path, identity: identity, rootScope: candidate.rootScope,
+                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+                        chunks: chunks)
+                }
+                if !embeddings.isEmpty, revision == ticket, !Task.isCancelled {
+                    try await store.replaceVectors(
+                        path: path, identity: identity, rootScope: candidate.rootScope,
+                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+                        embeddings: embeddings)
+                }
+            } catch {
+                // Leave already-committed text searchable and let the next pass retry the missing vectors.
+                return true
+            }
+        } else if needsContent, case .skipped(let reason) = outcome {
+            try? await store.recordState(
+                path: path, identity: identity, rootScope: candidate.rootScope,
+                policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+                state: .skipped, skipReason: reason)
+        } else if needsContent, case .failed(let message) = outcome {
+            try? await store.recordState(
+                path: path, identity: identity, rootScope: candidate.rootScope,
+                policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+                state: message == "cancelled" ? .pending : .failed,
+                failureReason: message == "cancelled" ? nil : message)
+        }
+        return true
     }
 
     public func search(
         query: String,
         policy: FileSearchPolicy,
-        limit: Int = 20
+        limit: Int = 20,
+        momentsPerVideo: Int = 1,
+        kinds: Set<ContentSourceKind>? = nil
     ) async -> [ContentSearchHit] {
-        (try? await store.search(query: query, policy: policy, limit: limit)) ?? []
+        (try? await store.search(
+            query: query, policy: policy, limit: limit, momentsPerVideo: momentsPerVideo, kinds: kinds)) ?? []
     }
 
     public func searchVectors(
@@ -221,7 +329,9 @@ public actor ContentIndexCoordinator {
         preprocessingVersion: Int,
         policy: FileSearchPolicy,
         minimumScore: Double = 0.25,
-        limit: Int = 20
+        limit: Int = 20,
+        momentsPerVideo: Int = 1,
+        kinds: Set<ContentSourceKind>? = nil
     ) async -> [ContentSearchHit] {
         (try? await store.searchVectors(
             queryVector: queryVector,
@@ -229,7 +339,7 @@ public actor ContentIndexCoordinator {
             preprocessingVersion: preprocessingVersion,
             policy: policy,
             minimumScore: minimumScore,
-            limit: limit)) ?? []
+            limit: limit, momentsPerVideo: momentsPerVideo, kinds: kinds)) ?? []
     }
 
     /// Persists visual embeddings into the content store without disturbing existing FTS5 chunks.
@@ -330,101 +440,156 @@ public actor ContentIndexCoordinator {
             guard let resolved = realpath(rawRoot, nil) else { continue }
             defer { free(resolved) }
             let rootPath = String(cString: resolved)
-            let listed = lister.walk(rootPath, prior: policy.prior(of: rootPath), policy: policy)
-            for (path, child) in listed where !child.isDirectory {
+            guard !ContentExtractor.isProtected(rootPath, prefixes: store.protectedPrefixes) else { continue }
+            var stack: [(path: String, prior: Int8)] = [(rootPath, policy.prior(of: rootPath))]
+            while let (folder, prior) = stack.popLast() {
                 if Task.isCancelled || paused { break }
-                guard !ContentExtractor.isPackagePath(path) else { continue }
-                let url = URL(filePath: path, directoryHint: .notDirectory)
-                guard Self.videoExtensions.contains(url.pathExtension.lowercased()) else { continue }
-                guard let identity = ContentFileIdentity.read(at: url) else { continue }
-                if await relocateIfUnchanged(to: path, identity: identity, rootScope: rootPath) {
-                    continue
+                var childFolders: [(path: String, prior: Int8)] = []
+                var files: [String] = []
+                lister.list(folder, prior: prior, policy: policy) { entries, _, name in
+                    for entry in entries {
+                        let entryName = String(decoding: name(entry), as: UTF8.self)
+                        let childPath = FileIndexCrawler.path(folder, entryName)
+                        guard !ContentExtractor.isPackagePath(childPath),
+                            !ContentExtractor.isProtected(childPath, prefixes: store.protectedPrefixes)
+                        else { continue }
+                        if entry.isDirectory {
+                            childFolders.append((childPath, policy.prior(of: childPath)))
+                        } else {
+                            let ext = (entryName as NSString).pathExtension.lowercased()
+                            if Self.videoExtensions.contains(ext) {
+                                files.append(childPath)
+                            }
+                        }
+                    }
                 }
-                let needsChunks = await needsIndexing(path: path, identity: identity, policy: policy)
-                let needsVectors = vectorSpec != nil && !vectorizedPaths.contains(path)
-                guard needsChunks || needsVectors else {
-                    continue
+                stack.append(contentsOf: childFolders)
+                for path in files {
+                    if Task.isCancelled || paused { break }
+                    let url = URL(filePath: path, directoryHint: .notDirectory)
+                    guard let identity = ContentFileIdentity.read(at: url) else { continue }
+                    let relocated = await relocateIfUnchanged(to: path, identity: identity, rootScope: rootPath)
+                    let needsChunks = await needsIndexing(path: path, identity: identity, policy: policy)
+                    let needsVectors: Bool
+                    if let vectorSpec {
+                        if relocated {
+                            needsVectors = !((try? await store.hasVectors(
+                                path: path,
+                                modelRevision: vectorSpec.modelRevision,
+                                preprocessingVersion: vectorSpec.preprocessingVersion)) ?? false)
+                        } else {
+                            needsVectors = !vectorizedPaths.contains(path)
+                        }
+                    } else {
+                        needsVectors = false
+                    }
+                    guard needsChunks || needsVectors else { continue }
+                    found.append(VideoCandidate(path: path, rootScope: rootPath, identity: identity))
+                    if found.count >= limit { return found }
                 }
-                found.append(VideoCandidate(path: path, rootScope: rootPath, identity: identity))
-                if found.count >= limit { return found }
             }
         }
         return found
     }
 
     /// Incrementally refreshes modified folders reported by FSEvents and purges deleted files.
+    /// When paused, change events are retained in a bounded queue until resumed.
     @discardableResult
     public func refreshFolders(
         _ folders: [String],
         policy: FileSearchPolicy,
-        maxFiles: Int = 50
+        maxFiles: Int = 50,
+        embeddingProvider: ContentEmbeddingProvider? = nil
     ) async -> ContentIndexStats {
         let ticket = revision
         activePolicy = policy
-        guard !policy.roots.isEmpty, !paused, !folders.isEmpty else { return await stats() }
-        let fm = FileManager.default
+        guard !policy.roots.isEmpty else { return await stats() }
+        if paused {
+            enqueueFolders(folders)
+            return await stats()
+        }
+        var batch = Set(folders)
+        if !queuedFolders.isEmpty {
+            batch.formUnion(queuedFolders)
+            queuedFolders.removeAll()
+        }
+        guard !batch.isEmpty else { return await stats() }
+        let canonicalRoots = ContentIndexStore.canonicalRoots(of: policy)
+        let vectorized = await vectorizedPaths(embeddingProvider)
         var processed = 0
-        for folder in Set(folders) {
-            if Task.isCancelled || paused || revision != ticket || processed >= maxFiles { break }
-            guard let rootScope = policy.roots.first(where: { FileSearchScope.contains($0, folder) }),
-                let names = try? fm.contentsOfDirectory(atPath: folder)
+        var unprocessed = Set<String>()
+        for rawFolder in batch {
+            let folder = Self.canonicalFolder(rawFolder)
+            if Task.isCancelled || paused || revision != ticket {
+                unprocessed.insert(folder)
+                continue
+            }
+            if processed >= maxFiles {
+                unprocessed.insert(folder)
+                continue
+            }
+            guard let rootScope = canonicalRoots.first(where: { FileSearchScope.contains($0, folder) }),
+                !ContentExtractor.isProtected(folder, prefixes: store.protectedPrefixes),
+                !ContentExtractor.isPackagePath(folder)
             else { continue }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else {
+                // Folder was deleted or became unreadable: purge any stored entries beneath it.
+                if !FileManager.default.fileExists(atPath: folder) {
+                    try? await store.purgePathPrefix(folder)
+                }
+                continue
+            }
+            let liveNames = Set(names)
+            if let existingChildren = try? await store.indexedPaths(inFolder: folder) {
+                for existingPath in existingChildren {
+                    let name = URL(filePath: existingPath, directoryHint: .notDirectory).lastPathComponent
+                    if !liveNames.contains(name) {
+                        try? await store.purgeFile(at: existingPath)
+                    } else if !(await store.isAllowed(path: existingPath, policy: policy)) {
+                        try? await store.purgeFile(at: existingPath)
+                    }
+                }
+            }
             for name in names {
-                if Task.isCancelled || paused || revision != ticket || processed >= maxFiles { break }
-                if !policy.includesHiddenFiles && name.hasPrefix(".") { continue }
+                if Task.isCancelled || paused || revision != ticket || processed >= maxFiles {
+                    unprocessed.insert(folder)
+                    break
+                }
                 let path = folder == "/" ? "/" + name : folder + "/" + name
-                let excluded = name.withCString { pointer in
-                    policy.ignore.excludes(name: pointer, length: name.utf8.count, path: { path })
-                }
-                if excluded || ContentExtractor.isPackagePath(path) {
-                    try? await store.purgePathPrefix(path)
-                    continue
-                }
                 let url = URL(filePath: path, directoryHint: .notDirectory)
                 guard ContentExtractor.sourceKind(for: url) != nil,
-                    let identity = ContentFileIdentity.read(at: url)
+                    await store.isAllowed(path: path, policy: policy)
                 else { continue }
-                if await relocateIfUnchanged(to: path, identity: identity, rootScope: rootScope) {
-                    continue
+                if await process(
+                    Candidate(path: path, rootScope: rootScope), policy: policy, ticket: ticket,
+                    provider: embeddingProvider, hasVectors: vectorized.contains(path), willExtract: { _ in })
+                {
+                    processed += 1
                 }
-                guard await needsIndexing(path: path, identity: identity, policy: policy) else {
-                    continue
-                }
-                try? await store.recordState(
-                    path: path, identity: identity, rootScope: rootScope,
-                    policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                    state: .pending)
-                let outcome = await ContentExtractor.extract(
-                    url: url, identity: identity, configuration: configuration.extractor)
-                if Task.isCancelled || revision != ticket { break }
-                guard activePolicy?.fingerprint == policy.fingerprint,
-                    let after = ContentFileIdentity.read(at: url), after == identity
-                else {
-                    try? await store.purgeFile(at: path)
-                    continue
-                }
-                switch outcome {
-                case .extracted(let chunks):
-                    try? await store.replaceChunks(
-                        path: path, identity: after, rootScope: rootScope,
-                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                        chunks: chunks)
-                case .skipped(let reason):
-                    try? await store.recordState(
-                        path: path, identity: after, rootScope: rootScope,
-                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                        state: .skipped, skipReason: reason)
-                case .failed(let message):
-                    try? await store.recordState(
-                        path: path, identity: after, rootScope: rootScope,
-                        policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
-                        state: message == "cancelled" ? .pending : .failed,
-                        failureReason: message == "cancelled" ? nil : message)
-                }
-                processed += 1
             }
         }
+        if !unprocessed.isEmpty {
+            enqueueFolders(unprocessed)
+        }
         return await stats()
+    }
+
+    private static func canonicalFolder(_ rawFolder: String) -> String {
+        let trimmed = rawFolder == "/" ? "/" : rawFolder.hasSuffix("/") ? String(rawFolder.dropLast()) : rawFolder
+        guard let resolved = realpath(trimmed, nil) else { return trimmed }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    private func enqueueFolders<S: Sequence>(_ folders: S) where S.Element == String {
+        for folder in folders where !folder.isEmpty {
+            if queuedFolders.contains(folder) { continue }
+            if queuedFolders.count >= Self.maxQueuedFolders {
+                queuedOverflow = true
+                return
+            }
+            queuedFolders.insert(folder)
+        }
     }
 
     private struct Candidate: Sendable {
@@ -437,16 +602,38 @@ public actor ContentIndexCoordinator {
         candidates.reserveCapacity(min(256, limit))
         let lister = FileIndexCrawler.Lister()
         for rawRoot in policy.roots {
+            if Task.isCancelled { return [] }
             guard let resolved = realpath(rawRoot, nil) else { continue }
             defer { free(resolved) }
             let rootPath = String(cString: resolved)
-            let listed = lister.walk(rootPath, prior: policy.prior(of: rootPath), policy: policy)
-            for (path, child) in listed where !child.isDirectory {
-                guard !ContentExtractor.isPackagePath(path) else { continue }
-                let url = URL(filePath: path, directoryHint: .notDirectory)
-                guard ContentExtractor.sourceKind(for: url) != nil else { continue }
-                candidates.append(Candidate(path: path, rootScope: rootPath))
-                if candidates.count >= limit { return candidates }
+            guard !ContentExtractor.isProtected(rootPath, prefixes: store.protectedPrefixes) else { continue }
+            var stack: [(path: String, prior: Int8)] = [(rootPath, policy.prior(of: rootPath))]
+            while let (folder, prior) = stack.popLast() {
+                if Task.isCancelled { return [] }
+                var childFolders: [(path: String, prior: Int8)] = []
+                var hitLimit = false
+                lister.list(folder, prior: prior, policy: policy) { entries, _, name in
+                    for entry in entries {
+                        let entryName = String(decoding: name(entry), as: UTF8.self)
+                        let childPath = FileIndexCrawler.path(folder, entryName)
+                        guard !ContentExtractor.isPackagePath(childPath),
+                            !ContentExtractor.isProtected(childPath, prefixes: store.protectedPrefixes)
+                        else { continue }
+                        if entry.isDirectory {
+                            childFolders.append((childPath, policy.prior(of: childPath)))
+                        } else {
+                            let url = URL(filePath: childPath, directoryHint: .notDirectory)
+                            guard ContentExtractor.sourceKind(for: url) != nil else { continue }
+                            candidates.append(Candidate(path: childPath, rootScope: rootPath))
+                            if candidates.count >= limit {
+                                hitLimit = true
+                                return
+                            }
+                        }
+                    }
+                }
+                if hitLimit { return candidates }
+                stack.append(contentsOf: childFolders)
             }
         }
         return candidates

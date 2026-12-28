@@ -51,7 +51,7 @@ struct NotesSettingsView: View {
             FeatureCommandsSection(owner: .notes, anchor: .notesCommands)
                 .settingsEnabled(settings.notesEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.notes)
     }
 }

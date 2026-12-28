@@ -16,6 +16,7 @@ struct GeneralSettingsView: View {
                 }
             } header: {
                 SettingsSectionHeader(.generalGlobalShortcuts)
+                    .settingsSectionHeader()
             }
 
             Section {
@@ -32,6 +33,14 @@ struct GeneralSettingsView: View {
                 Toggle(isOn: $settings.showInMenuBar) {
                     SettingsRowTitle(.generalGeneral, "Show in menu bar")
                     Text("Shortcuts still work when the menu bar icon is hidden.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Toggle(isOn: $settings.launcherShowsSuggestions) {
+                    SettingsRowTitle(.generalGeneral, "Show suggestions")
+                    Text("Shows your most-used items when the search field is empty.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Picker(selection: $settings.popToRootTimeout) {
                     ForEach(PopToRootTimeout.allCases) { timeout in
@@ -40,6 +49,8 @@ struct GeneralSettingsView: View {
                 } label: {
                     SettingsRowTitle(.generalGeneral, "Pop to Root Search")
                     Text("After the launcher closes.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Picker(selection: $settings.escapeKeyBehavior) {
                     ForEach(EscapeKeyBehavior.allCases) { behavior in
@@ -48,6 +59,8 @@ struct GeneralSettingsView: View {
                 } label: {
                     SettingsRowTitle(.generalGeneral, "Escape Key Behavior")
                     Text("When the search field is empty.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 // Empty only when TIS fails; one layout still lists, so the row stays put.
                 if !inputSources.isEmpty {
@@ -59,6 +72,8 @@ struct GeneralSettingsView: View {
                     } label: {
                         SettingsRowTitle(.generalGeneral, "Auto-switch input source")
                         Text("While the launcher is open.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 LabeledContent {
@@ -66,9 +81,12 @@ struct GeneralSettingsView: View {
                 } label: {
                     SettingsRowTitle(.generalGeneral, "Welcome guide")
                     Text("The steps iFinder showed on first launch.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 SettingsSectionHeader(.generalGeneral)
+                    .settingsSectionHeader()
             }
 
             Section {
@@ -89,6 +107,7 @@ struct GeneralSettingsView: View {
                 Toggle(isOn: $settings.animationsEnabled) {
                     SettingsRowTitle(.generalAppearance, "Show animations")
                 }
+                LauncherGlassControls()
                 InterfaceSizeRow()
                 WindowModeRow()
                     .background {
@@ -102,9 +121,12 @@ struct GeneralSettingsView: View {
                 Toggle(isOn: $settings.paletteDraggable) {
                     SettingsRowTitle(.generalAppearance, "Drag to move the launcher")
                     Text("Move the launcher by dragging the search bar.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 SettingsSectionHeader(.generalAppearance)
+                    .settingsSectionHeader()
             }
 
             if settings.compactMode { CompactShortcutsSection() }
@@ -120,16 +142,15 @@ struct GeneralSettingsView: View {
                 } label: {
                     SettingsRowTitle(.generalCalculator, "Number format")
                     Text("With a decimal comma, use ; to separate arguments.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 SettingsSectionHeader(.generalCalculator)
+                    .settingsSectionHeader()
             }
 
             Section {
-                Toggle(isOn: $settings.launcherShowsSuggestions) {
-                    SettingsRowTitle(.generalSearch, "Show suggestions")
-                    Text("Shows your most-used items when the search field is empty.")
-                }
                 Picker(selection: $settings.rootSearchSensitivity) {
                     ForEach(SearchSensitivity.allCases) { sensitivity in
                         Text(sensitivity.title).tag(sensitivity)
@@ -137,6 +158,8 @@ struct GeneralSettingsView: View {
                 } label: {
                     SettingsRowTitle(.generalSearch, "Search sensitivity")
                     Text("A lower value allows less exact matches.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 LabeledContent {
                     Button("Reset…", role: .destructive) {
@@ -146,14 +169,17 @@ struct GeneralSettingsView: View {
                 } label: {
                     SettingsRowTitle(.generalSearch, "Learned ranking")
                     Text("Learned privately from the results you pick.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 SettingsSectionHeader(.generalSearch)
+                    .settingsSectionHeader()
             }
 
             AllowedDeepLinksSection()
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.general)
         .confirmationDialog(
             "Reset learned launcher ranking?",
@@ -183,36 +209,92 @@ struct GeneralSettingsView: View {
 
 private struct WindowModeRow: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
 
     private static let preview = CGSize(width: 135, height: 80)
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
         SettingsRow(
             title: "Window mode",
             subtitle: String(localized: "Choose how the launcher opens."),
             subtitleLineLimit: 2, alignment: .top, anchor: .generalAppearance
         ) {
             HStack(spacing: Theme.Spacing.md) {
-                option(String(localized: "Compact"), image: "WindowModeCompact", compact: true)
-                option(String(localized: "Expanded"), image: "WindowModeExpanded", compact: false)
+                WindowModeCard(
+                    title: String(localized: "Compact"),
+                    image: "WindowModeCompact",
+                    previewSize: Self.preview,
+                    selected: settings.compactMode,
+                    style: style
+                ) {
+                    select(compact: true)
+                }
+                WindowModeCard(
+                    title: String(localized: "Expanded"),
+                    image: "WindowModeExpanded",
+                    previewSize: Self.preview,
+                    selected: !settings.compactMode,
+                    style: style
+                ) {
+                    select(compact: false)
+                }
             }
         }
     }
 
-    private func option(_ title: String, image: String, compact: Bool) -> some View {
-        let selected = settings.compactMode == compact
-        return Button {
+    private func select(compact: Bool) {
+        guard settings.compactMode != compact else { return }
+        if reduceMotion || !settings.animationsEnabled {
             settings.compactMode = compact
-        } label: {
+        } else {
+            withAnimation(.easeOut(duration: Theme.Duration.settingsTabFade)) {
+                settings.compactMode = compact
+            }
+        }
+    }
+}
+
+private struct WindowModeCard: View {
+    let title: String
+    let image: String
+    let previewSize: CGSize
+    let selected: Bool
+    let style: SettingsSurfaceStyle
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.barControl, style: .continuous)
+        let borderWidth: CGFloat = selected ? (style.highContrast ? 2.0 : 1.5) : style.hairlineWidth
+        let borderColor: Color = selected
+            ? Color.accentColor
+            : (isHovered ? style.cardStroke : style.hairlineColor)
+        Button(action: action) {
             VStack(spacing: Theme.Spacing.xs) {
                 Image(image)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: Self.preview.width, height: Self.preview.height)
-                    .clipShape(
-                        RoundedRectangle(cornerRadius: Theme.Radius.barControl, style: .continuous)
-                    )
+                    .frame(width: previewSize.width, height: previewSize.height)
+                    .clipShape(shape)
                     .saturation(selected ? 1 : 0)
+                    .opacity(selected ? 1 : (isHovered ? 0.92 : 0.74))
+                    .overlay {
+                        shape.strokeBorder(borderColor, lineWidth: borderWidth)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(
+                        color: .black.opacity(selected ? (style.isDark ? 0.30 : 0.12) : 0),
+                        radius: selected ? 4 : 0, y: selected ? 1.5 : 0)
                 Text(title)
                     .font(.caption)
                     .fontWeight(selected ? .semibold : .regular)
@@ -221,6 +303,7 @@ private struct WindowModeRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(WindowModeButtonStyle())
+        .onHover { isHovered = $0 }
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -254,29 +337,53 @@ private struct WindowModeButtonStyle: ButtonStyle {
 /// Three glyph steps read as a legend; a true-to-scale "Aa" would look identical at 1.1.
 private struct InterfaceSizeRow: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
 
     private static let glyph: [InterfaceSize: CGFloat] = [
         .standard: 11, .large: 14, .larger: 17
     ]
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
+        let trayShape = RoundedRectangle(cornerRadius: Theme.Radius.barControl + 2, style: .continuous)
+        let trayFill: Color = style.reduceTransparency
+            ? Color(nsColor: .controlBackgroundColor)
+            : (style.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.04))
         SettingsRow(
             title: "Interface size",
             subtitle: String(localized: "Resizes the launcher and its panels, but not Settings."),
             anchor: .generalAppearance
         ) {
-            HStack(spacing: Theme.Spacing.xs) {
+            HStack(spacing: Theme.Spacing.xxs) {
                 ForEach(InterfaceSize.allCases) { size in
                     segment(size)
                 }
             }
+            .padding(2)
+            .background(trayFill, in: trayShape)
+            .overlay(trayShape.strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
         }
     }
 
     private func segment(_ size: InterfaceSize) -> some View {
         let selected = settings.interfaceSize == size
         return Button {
-            settings.interfaceSize = size
+            guard settings.interfaceSize != size else { return }
+            if reduceMotion || !settings.animationsEnabled {
+                settings.interfaceSize = size
+            } else {
+                withAnimation(.easeOut(duration: Theme.Duration.settingsTabFade)) {
+                    settings.interfaceSize = size
+                }
+            }
         } label: {
             Text(verbatim: "Aa")
                 .font(.system(size: Self.glyph[size] ?? 13, weight: .medium))

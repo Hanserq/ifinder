@@ -16,15 +16,19 @@ struct SettingsSidebarView: View {
                 found
             }
         }
+        .background(SettingsSidebarBackdrop())
         .searchable(text: $query, isPresented: $searching, placement: .sidebar, prompt: "Search")
         .onExitCommand { query = "" }
+        .onChange(of: query) { _, newValue in
+            if newValue.isEmpty { highlighted = nil }
+        }
         .background(focusShortcut)
     }
 
     private var browse: some View {
         List(selection: selection) {
             ForEach(SettingsSection.allCases) { section in
-                Section(section.title) {
+                Section {
                     ForEach(section.tabs) { tab in
                         Label {
                             Text(tab.title)
@@ -33,10 +37,14 @@ struct SettingsSidebarView: View {
                         }
                         .tag(tab)
                     }
+                } header: {
+                    Text(section.title)
+                        .settingsSectionHeader()
                 }
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         // Pin the style before mounting; the implicit sidebar style paints icons a frame late.
         .labelStyle(.titleAndIcon)
     }
@@ -49,13 +57,17 @@ struct SettingsSidebarView: View {
         } else {
             // A second `List`, so result IDs and `SettingsTab` never share a selection namespace.
             List(selection: $highlighted) {
-                Section("Results") {
+                Section {
                     ForEach(results) { entry in
                         SettingsSearchResultRow(entry: entry).tag(entry.id)
                     }
+                } header: {
+                    Text("Results")
+                        .settingsSectionHeader()
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
             .onChange(of: highlighted) { _, id in
                 guard let entry = results.first(where: { $0.id == id }) else { return }
                 navigation.select(entry.tab, revealing: entry.target)
@@ -88,7 +100,9 @@ private struct SettingsSearchResultRow: View {
     var body: some View {
         Label {
             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                Text(entry.title).lineLimit(1)
+                Text(entry.title)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
                 Text(entry.breadcrumb)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -100,12 +114,13 @@ private struct SettingsSearchResultRow: View {
         }
         // Centred, not first-baseline: the tile sits against a two-line title and breadcrumb.
         .labelStyle(CenteredLabelStyle())
+        .padding(.vertical, 1)
     }
 }
 
 private struct CenteredLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
-        HStack(alignment: .center) {
+        HStack(alignment: .center, spacing: Theme.Spacing.md) {
             configuration.icon
             configuration.title
         }

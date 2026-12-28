@@ -27,11 +27,11 @@ struct QuickActionsSettingsView: View {
                     // Every shortcut fails without it; better said here than found one press later.
                     HStack(alignment: .center, spacing: Theme.Spacing.lg) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Theme.Colors.warning)
                             .frame(width: Theme.Size.settingsRowIcon)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                             Text(Permissions.appControlRequired)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Theme.Colors.warning)
                             Text("Needed to read your selection.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -51,7 +51,7 @@ struct QuickActionsSettingsView: View {
             }
             .settingsEnabled(appSettings.quickActionsEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.quickActions)
         .onReceive(refreshTimer) { _ in isTrusted = Permissions.isAccessibilityTrusted() }
         .settingsEditorPanel(item: $editingAction) { action in
@@ -136,6 +136,8 @@ struct QuickActionsSettingsView: View {
     private func editButton(title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             SymbolImage(name: "pencil", size: Theme.Size.quickActionHeaderIcon)
+                .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Edit \(title)")

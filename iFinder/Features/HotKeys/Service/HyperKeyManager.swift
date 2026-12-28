@@ -9,9 +9,14 @@ final class HyperKeyManager: HealthCheckable {
         case off
         case active
         case needsAccessibility
+        case needsKeyboardAccess
         case blocked(appName: String)
         case remapUnavailable
         case paused
+    }
+
+    static var keyboardAccessMessage: String {
+        String(localized: "Check Input Monitoring for iFinder, then relaunch iFinder to restore the Hyper Key.")
     }
 
     private(set) var status: Status = .off
@@ -122,7 +127,13 @@ final class HyperKeyManager: HealthCheckable {
         guard Permissions.isAccessibilityTrusted() else { return retryLater(.needsAccessibility) }
         guard instanceLock.acquire() else { return block(by: otherInstanceName) }
         setRoute(route)
-        guard tap.install() else { return retryLater(.needsAccessibility) }
+        switch tap.install() {
+        case .ready: break
+        case .denied: return retryLater(.needsAccessibility)
+        case .restricted:
+            if status != .needsKeyboardAccess { onProblem?(Self.keyboardAccessMessage) }
+            return stop(.needsKeyboardAccess)
+        }
         if key == .capsLock, remapper.mapping == nil { tap.unlatchCapsLock() }
         // A modifier needs no remap, so cleanup still pending on some keyboard cannot block it.
         let update = remapper.apply(route.remap)

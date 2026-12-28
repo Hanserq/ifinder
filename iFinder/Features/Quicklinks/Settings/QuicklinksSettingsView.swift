@@ -28,7 +28,7 @@ struct QuicklinksSettingsView: View {
             }
             .settingsEnabled(settings.quicklinksEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.quicklinks)
     }
 
@@ -40,7 +40,7 @@ struct QuicklinksSettingsView: View {
                 "Changes can't be saved: the database couldn't be opened. Its file is untouched.",
                 systemImage: "exclamationmark.triangle.fill"
             )
-            .foregroundStyle(.orange)
+            .foregroundStyle(Theme.Colors.warning)
         }
     }
 
@@ -51,12 +51,18 @@ struct QuicklinksSettingsView: View {
                 SettingsFilterField(prompt: "Search quicklinks…", query: $query)
             }
             if results.isEmpty {
-                Text(
-                    store.quicklinks.isEmpty
-                        ? "No quicklinks yet."
-                        : "No quicklink matches “\(query)”."
-                )
-                .foregroundStyle(.secondary)
+                if store.quicklinks.isEmpty {
+                    SettingsEmptyState(
+                        systemImage: Quicklink.sfSymbol,
+                        title: "No quicklinks yet.",
+                        tint: SettingsTab.quicklinks.tint)
+                } else {
+                    SettingsEmptyState(
+                        systemImage: "magnifyingglass",
+                        title: "No quicklink matches “\(query)”.",
+                        tint: .gray)
+                        .multilineTextAlignment(.center)
+                }
             } else {
                 ForEach(results) { quicklink in
                     QuicklinkSettingsRow(
@@ -143,11 +149,13 @@ private struct QuicklinkSettingsRow: View {
         } trailing: {
             if quicklink.isPinned {
                 Image(systemName: "pin.fill")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .help("Pinned to the top")
             }
             if !quicklink.showsInRootSearch {
                 Image(systemName: "eye.slash")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .help("Hidden from root search")
             }
@@ -162,6 +170,8 @@ private struct QuicklinkSettingsRow: View {
 
             Button(action: onEdit) {
                 Image(systemName: "pencil")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Edit Quicklink")
@@ -169,7 +179,9 @@ private struct QuicklinkSettingsRow: View {
 
             Button(action: onDelete) {
                 Image(systemName: "trash")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete Quicklink")

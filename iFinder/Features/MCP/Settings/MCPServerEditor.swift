@@ -101,8 +101,9 @@ struct MCPServerEditor: View {
                             .settingsEditorTextField()
                     }
                     field("Handle") {
-                        Text(verbatim: "@\(MCPSlug.normalize(name.isEmpty ? target.server.slug : name))")
-                            .foregroundStyle(.secondary)
+                        SettingsStatusBadge(
+                            title: "@\(MCPSlug.normalize(name.isEmpty ? target.server.slug : name))",
+                            monospaced: true)
                     }
                     field("Connection") {
                         SteadySegmentedPicker(
@@ -327,13 +328,13 @@ struct MCPServerEditor: View {
         case .running:
             ProgressView().controlSize(.small)
         case .found(let count):
-            Label("\(count) tools", systemImage: "checkmark.circle")
+            Label("\(count) tools", systemImage: "checkmark.circle.fill")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.Colors.success)
         case .failed(let message):
-            Label(message, systemImage: "exclamationmark.triangle")
+            Label(message, systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(Theme.Colors.warning)
         }
     }
 

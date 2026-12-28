@@ -8,6 +8,7 @@ struct WindowLayoutEntryPicker: View {
     @Environment(AppIndex.self) private var appIndex
     @State private var showingAppPicker = false
     @State private var showingEntries = false
+    @State private var hoveredEntryID: WindowLayoutEntry.ID?
 
     var body: some View {
         HStack(spacing: Theme.Spacing.sm) {
@@ -97,6 +98,7 @@ struct WindowLayoutEntryPicker: View {
     private func row(_ entry: WindowLayoutEntry) -> some View {
         let app = AppPresentation.resolve(bundleID: entry.bundleID, in: appIndex)
         let isSelected = entry.id == draft.selectedEntryID
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous)
         return Button {
             showingEntries = false
             draft.select(entryID: entry.id)
@@ -104,6 +106,7 @@ struct WindowLayoutEntryPicker: View {
             HStack(spacing: Theme.Spacing.sm) {
                 Image(nsImage: app.icon)
                     .resizable()
+                    .interpolation(.high)
                     .frame(width: Theme.Size.settingsRowIcon, height: Theme.Size.settingsRowIcon)
                 Text(app.name).lineLimit(1)
                 Spacer(minLength: Theme.Spacing.sm)
@@ -114,12 +117,17 @@ struct WindowLayoutEntryPicker: View {
             .padding(.horizontal, Theme.Spacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: Theme.Size.layoutControlHeight)
-            .contentShape(Rectangle())
             .background(
-                RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous)
-                    .fill(isSelected ? Theme.Colors.selection : Color.clear))
+                shape.fill(
+                    isSelected
+                        ? Theme.Colors.selection
+                        : (hoveredEntryID == entry.id ? Theme.Colors.rowHover : Color.clear)))
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .onHover { isHovering in
+            hoveredEntryID = isHovering ? entry.id : (hoveredEntryID == entry.id ? nil : hoveredEntryID)
+        }
     }
 
     private var targetDisplay: WindowLayoutDisplay? {

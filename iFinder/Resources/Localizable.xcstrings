@@ -1,6 +1,58 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Check Input Monitoring for iFinder, then relaunch iFinder to restore the Hyper Key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Überprüfe die Eingabeüberwachung für iFinder und starte iFinder neu, um die Hyper-Taste wieder zu verwenden."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revisa la monitorización de entrada de iFinder y reinicia iFinder para recuperar la tecla Hyper."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifiez la surveillance de la saisie pour iFinder, puis relancez iFinder pour réactiver la touche Hyper."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iFinder の入力監視を確認し、iFinder を再起動して Hyper キーを再び有効にしてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iFinder의 입력 모니터링을 확인한 다음 iFinder를 다시 실행하여 Hyper 키를 복원하세요."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verifique o Monitoramento de Entrada do iFinder e reinicie o iFinder para reativar a tecla Hyper."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте доступ iFinder к мониторингу ввода и перезапустите iFinder, чтобы снова использовать клавишу Hyper."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请检查 iFinder 的输入监控权限，然后重新启动 iFinder 以恢复 Hyper 键功能。"
+          }
+        }
+      }
+    },
     "Play Scene" : {
       "localizations" : {
         "de" : {

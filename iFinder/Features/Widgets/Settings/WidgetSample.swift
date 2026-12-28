@@ -2,11 +2,21 @@ import SwiftUI
 
 struct WidgetSample: View {
     @Environment(ExtensionCoordinator.self) private var extensions
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
     let kind: LauncherWidget
     var compact = false
     var span = 3
 
     var body: some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
         Group {
             if compact {
                 VStack(spacing: 4) {
@@ -23,7 +33,8 @@ struct WidgetSample: View {
         .padding(.horizontal, Theme.Spacing.lg)
         .padding(.vertical, Theme.Spacing.sm)
         .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64)
-        .background(Theme.Colors.controlSurface, in: RoundedRectangle(cornerRadius: Theme.Radius.row))
+        .background(style.controlFill, in: shape)
+        .overlay(shape.strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
         .accessibilityHidden(true)
         .allowsHitTesting(false)
     }

@@ -14,8 +14,11 @@ struct RoomsSection: View {
             }
 
             if store.rooms.isEmpty {
-                Text("Save a project's windows as a room, then walk into it with one shortcut.")
-                    .foregroundStyle(.secondary)
+                SettingsEmptyState(
+                    systemImage: Room.sfSymbol,
+                    title: "Save a project's windows as a room, then walk into it with one shortcut.",
+                    tint: SettingsTab.windowManagement.tint)
+                    .multilineTextAlignment(.center)
             } else {
                 ForEach(store.rooms) { room in
                     RoomSettingsRow(room: room, showsInLauncher: settings.windowRoomsShowInLauncher)
@@ -60,6 +63,8 @@ private struct RoomSettingsRow: View {
                 mainApp.send(.enterRoom(room.id))
             } label: {
                 Image(systemName: "play")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Enter this room")
@@ -69,6 +74,8 @@ private struct RoomSettingsRow: View {
                 mainApp.send(.editRoomWindows(room.id))
             } label: {
                 Image(systemName: "macwindow.badge.plus")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Choose its windows")
@@ -79,6 +86,8 @@ private struct RoomSettingsRow: View {
             } label: {
                 Image(systemName: "trash")
                     .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete")

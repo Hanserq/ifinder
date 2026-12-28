@@ -54,15 +54,39 @@ final class HyperKeyTap {
 
     // MARK: - Tap lifecycle
 
-    /// Created here, so a refused grant fails synchronously; the session's thread then serves it.
-    @discardableResult
-    func install() -> Bool {
-        guard session == nil else { return true }
+    enum InstallResult { case ready, denied, restricted }
+
+    nonisolated static let requiredEvents: CGEventMask =
+        (1 << CGEventType.keyDown.rawValue)
+        | (1 << CGEventType.keyUp.rawValue)
+        | (1 << CGEventType.flagsChanged.rawValue)
+
+    static func receivesKeyboardEvents(_ mask: CGEventMask) -> Bool {
+        mask & requiredEvents == requiredEvents
+    }
+
+    private func ownTaps() -> [CGEventTapInformation] {
+        HyperKeyConflictScanner.eventTaps().filter {
+            $0.tappingProcess == getpid() && $0.options == .defaultTap
+        }
+    }
+
+    func install() -> InstallResult {
+        guard session == nil else { return .ready }
+        let existing = Set(ownTaps().map(\.eventTapID))
         let engine = HyperKeyEngine(route: route, includesShift: includesShift)
         session = Session(engine: engine) { [weak self] route, effect in
             self?.handle(effect, from: route)
         }
-        return session != nil
+        guard session != nil else { return .denied }
+        // A valid CGEvent tap can receive only flagsChanged. Check this new tap, since
+        // another feature in this process may already have a full keyboard tap.
+        let added = ownTaps().filter { !existing.contains($0.eventTapID) }
+        guard added.contains(where: { Self.receivesKeyboardEvents($0.eventsOfInterest) }) else {
+            tearDown()
+            return .restricted
+        }
+        return .ready
     }
 
     func tearDown() {
@@ -207,16 +231,12 @@ final class HyperKeyTap {
         ) {
             state = Mutex(State(engine: engine))
             self.deliver = deliver
-            let events: CGEventMask =
-                (1 << CGEventType.keyDown.rawValue)
-                | (1 << CGEventType.keyUp.rawValue)
-                | (1 << CGEventType.flagsChanged.rawValue)
             guard
                 let port = CGEvent.tapCreate(
                     tap: .cghidEventTap,
                     place: .headInsertEventTap,
                     options: .defaultTap,
-                    eventsOfInterest: events,
+                    eventsOfInterest: HyperKeyTap.requiredEvents,
                     callback: hyperKeyTapCallback,
                     userInfo: Unmanaged.passUnretained(self).toOpaque())
             else { return nil }

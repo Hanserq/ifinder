@@ -1,12 +1,39 @@
 import CoreGraphics
 import CoreText
+import CryptoKit
+import Darwin
 import Foundation
+import SQLite3
 import Testing
 
 @testable import FileIndexing
+@testable import iFinder
 
 @Suite("Persistent content index")
 struct ContentIndexTests {
+    @Test func damagedModelBytesAreRejectedBeforeLoading() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let text = root.appending(path: EmbeddingGemmaEngine.textFileName)
+        let vision = root.appending(path: EmbeddingGemmaEngine.mmprojFileName)
+        let spec = EmbeddingModelID.FileSpec(
+            filename: text.lastPathComponent, url: text, expectedBytes: 3,
+            expectedSHA256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        #expect(try await !spec.matches(text))
+        try Data("abc".utf8).write(to: text)
+        #expect(try await spec.matches(text))
+        try Data("abd".utf8).write(to: text)
+        #expect(try await !spec.matches(text))
+        try Data("ab".utf8).write(to: text)
+        #expect(try await !spec.matches(text))
+        let pair = EmbeddingGemmaEngine.WeightPair(textURL: text, mmprojURL: vision)
+        await #expect(throws: EmbeddingGemmaEngine.WeightError.self) {
+            try await pair.validate(for: .multimodal)
+        }
+    }
+
     private static func canonical(_ url: URL) throws -> URL {
         let values = try url.resourceValues(forKeys: [.canonicalPathKey])
         return URL(filePath: try #require(values.canonicalPath), directoryHint: .isDirectory)
@@ -152,7 +179,7 @@ struct ContentIndexTests {
         await store.deleteStore()
     }
 
-    @Test func coordinatorIndexesTextCodeAndPDFRespectsPauseAndResumesWithoutDuplicates() async throws {
+    @Test func coordinatorIndexesTextAndPDFSkipsCodeAndResumesWithoutDuplicates() async throws {
         let root = try Self.makeTempDir("content-coordinator")
         defer { try? FileManager.default.removeItem(at: root) }
         let dbURL = root.appending(path: "ContentIndex/content.sqlite")
@@ -186,7 +213,8 @@ struct ContentIndexTests {
 
         await coordinator.setPaused(false)
         let stats1 = await coordinator.indexPass(policy: policy, respectThrottle: false)
-        #expect(stats1.indexedCount == 3)
+        #expect(stats1.indexedCount == 2)
+        #expect(ContentExtractor.sourceKind(for: codeFile) == nil)
         #expect(stats1.databaseBytes > 0)
         #expect(stats1.folderBytes[scope.path, default: 0] > 0)
 
@@ -201,9 +229,7 @@ struct ContentIndexTests {
         #expect(pdfHit.location.pageNumber == 2)
 
         let codeHits = await coordinator.search(query: "Shinjuku", policy: policy)
-        #expect(codeHits.first?.fileName == "route.swift")
-        #expect(codeHits.first?.sourceKind == .code)
-        #expect(codeHits.first?.location.lineNumber == 1)
+        #expect(codeHits.isEmpty)
 
         // Reopen confirms offline persistence, and clearing drops everything.
         await store.close()
@@ -235,5 +261,432 @@ struct ContentIndexTests {
             context.endPDFPage()
         }
         context.closePDF()
+    }
+
+    @Test func streamingVerifyRejectsTamperViaCtimeAndCachesOnlyMatchingStamp() async throws {
+        let root = try Self.makeTempDir("model-verify")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let textURL = root.appending(path: EmbeddingGemmaEngine.textFileName)
+        let visionURL = root.appending(path: EmbeddingGemmaEngine.mmprojFileName)
+        let payload = Data(repeating: 0x41, count: 300_000) // > 256 KiB buffer to exercise multi-chunk loop.
+        let expectedHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let bigURL = root.appending(path: "big.gguf")
+        try payload.write(to: bigURL)
+        let bigSpec = EmbeddingModelID.FileSpec(
+            filename: bigURL.lastPathComponent, url: bigURL, expectedBytes: Int64(payload.count),
+            expectedSHA256: expectedHex)
+        let bigResult = try await bigSpec.verify(bigURL, cachedStamp: nil)
+        #expect(bigResult.didHash)
+        let bigWarm = try await bigSpec.verify(bigURL, cachedStamp: bigResult.stamp)
+        #expect(!bigWarm.didHash)
+        let abcSpec = EmbeddingModelID.FileSpec(
+            filename: textURL.lastPathComponent, url: textURL, expectedBytes: 3,
+            expectedSHA256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        // Missing file reports .missingFile cleanly.
+        await #expect(throws: EmbeddingModelID.VerificationFailure.missingFile(textURL.lastPathComponent)) {
+            _ = try await abcSpec.verify(textURL)
+        }
+
+        try Data("ab".utf8).write(to: textURL)
+        await #expect(
+            throws: EmbeddingModelID.VerificationFailure.sizeMismatch(
+                fileName: textURL.lastPathComponent, actual: 2, expected: 3))
+        {
+            _ = try await abcSpec.verify(textURL)
+        }
+
+        // Valid write hashes once; matching warm stamp skips re-hash.
+        try Data("abc".utf8).write(to: textURL)
+        let first = try await abcSpec.verify(textURL, cachedStamp: nil)
+        #expect(first.didHash)
+        let second = try await abcSpec.verify(textURL, cachedStamp: first.stamp)
+        #expect(!second.didHash)
+        #expect(second.stamp == first.stamp)
+
+        // Same-size tamper with forged original mtime must still invalidate via ctime and reject.
+        let originalDate = try #require(
+            try FileManager.default.attributesOfItem(atPath: textURL.path)[.modificationDate] as? Date)
+        usleep(10_000)
+        try Data("abd".utf8).write(to: textURL)
+        try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: textURL.path)
+        await #expect(throws: EmbeddingModelID.VerificationFailure.checksumMismatch(textURL.lastPathComponent)) {
+            _ = try await abcSpec.verify(textURL, cachedStamp: first.stamp)
+        }
+        #expect(try await !abcSpec.matches(textURL))
+
+        // WeightPair surfaces specific missing/size errors and ModelError messages stay readable.
+        let pair = EmbeddingGemmaEngine.WeightPair(textURL: root.appending(path: "missing.gguf"), mmprojURL: visionURL)
+        await #expect(throws: EmbeddingGemmaEngine.WeightError.self) {
+            try await pair.validate(for: .textOnly)
+        }
+        let checksumDesc = EmbeddingModelManager.ModelError.checksumMismatch("test.gguf").errorDescription ?? ""
+        #expect(checksumDesc.contains("SHA-256"))
+        let httpDesc = EmbeddingModelManager.ModelError.httpStatus(statusCode: 404, fileName: "test.gguf").errorDescription ?? ""
+        #expect(httpDesc.contains("404"))
+    }
+
+    @Test func oldV1SchemaMigratesToV2PreservingFTSVectorsAndPausePreference() async throws {
+        let root = try Self.makeTempDir("content-v1-migrate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let docs = root.appending(path: "Docs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let note = docs.appending(path: "legacy.txt")
+        try Data("Legacy harbor lighthouse notes\n".utf8).write(to: note)
+        let id = try #require(ContentFileIdentity.read(at: note))
+        let policy = FileSearchPolicy(
+            scopes: [docs.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+
+        let dbURL = root.appending(path: "ContentIndex/content.sqlite")
+        try FileManager.default.createDirectory(
+            at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // Create a raw v1 schema WITHOUT page_number/line_number/excerpt and WITHOUT chunks_fts table.
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        let db = try #require(rawDB)
+        let v1SQL = """
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta(key, value) VALUES('paused', '1');
+            CREATE TABLE files(
+              file_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              device INTEGER NOT NULL,
+              inode INTEGER NOT NULL,
+              canonical_path TEXT NOT NULL UNIQUE,
+              byte_size INTEGER NOT NULL,
+              mtime_sec INTEGER NOT NULL,
+              mtime_nsec INTEGER NOT NULL,
+              policy_fingerprint INTEGER NOT NULL,
+              extractor_version INTEGER NOT NULL,
+              state TEXT NOT NULL,
+              skip_reason TEXT,
+              failure_reason TEXT,
+              root_scope TEXT NOT NULL,
+              indexed_at REAL NOT NULL
+            );
+            CREATE TABLE chunks(
+              chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+              source_kind TEXT NOT NULL,
+              page_number INTEGER,
+              line_number INTEGER,
+              byte_offset INTEGER,
+              byte_length INTEGER,
+              start_ms INTEGER,
+              end_ms INTEGER,
+              sample_ms INTEGER,
+              text TEXT NOT NULL,
+              excerpt TEXT NOT NULL
+            );
+            CREATE TABLE vectors(
+              vector_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+              source_kind TEXT NOT NULL,
+              model_revision TEXT NOT NULL,
+              preprocessing_version INTEGER NOT NULL,
+              dimensions INTEGER NOT NULL,
+              start_ms INTEGER,
+              end_ms INTEGER,
+              sample_ms INTEGER,
+              vector BLOB NOT NULL
+            );
+            INSERT INTO files(
+              device, inode, canonical_path, byte_size, mtime_sec, mtime_nsec,
+              policy_fingerprint, extractor_version, state, root_scope, indexed_at
+            ) VALUES (
+              \(id.device), \(Int64(bitPattern: id.inode)), '\(note.path)', \(id.byteSize),
+              \(id.mtimeSeconds), \(id.mtimeNanos), \(Int64(bitPattern: policy.fingerprint)),
+              \(ContentExtractor.version), 'indexed', '\(docs.path)', 1.0
+            );
+            INSERT INTO chunks(file_id, source_kind, line_number, text, excerpt)
+            VALUES (1, 'text', 1, 'Legacy harbor lighthouse notes', 'Legacy harbor lighthouse notes');
+            PRAGMA user_version = 1;
+            """
+        #expect(sqlite3_exec(db, v1SQL, nil, nil, nil) == SQLITE_OK)
+        let vec: [Float] = [0.6, 0.8]
+        var insertStmt: OpaquePointer?
+        let insSQL = """
+            INSERT INTO vectors(
+              file_id, source_kind, model_revision, preprocessing_version, dimensions, start_ms, end_ms, sample_ms, vector
+            ) VALUES (1, 'video_semantic', 'legacy-model', 1, 2, 1000, 2000, 1500, ?1);
+            """
+        #expect(sqlite3_prepare_v2(db, insSQL, -1, &insertStmt, nil) == SQLITE_OK)
+        let blob = vec.withUnsafeBufferPointer { Data(buffer: $0) }
+        _ = blob.withUnsafeBytes { raw in
+            sqlite3_bind_blob(insertStmt, 1, raw.baseAddress, Int32(raw.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        #expect(sqlite3_step(insertStmt) == SQLITE_DONE)
+        sqlite3_finalize(insertStmt)
+        sqlite3_close(db)
+
+        // Opening upgrades to v2, preserves pause flag, rebuilds missing chunks_fts, and keeps vectors.
+        let store = try ContentIndexStore(databaseURL: dbURL)
+        #expect(try await store.isPaused())
+        let stats = try await store.stats()
+        #expect(stats.indexedCount == 1)
+        #expect(stats.chunkCount == 1)
+        #expect(stats.vectorCount == 1)
+        let ftsHits = try await store.search(query: "lighthouse", policy: policy)
+        #expect(ftsHits.count == 1)
+        #expect(ftsHits.first?.filePath == note.path)
+        let vecHits = try await store.searchVectors(
+            queryVector: [0.6, 0.8], modelRevision: "legacy-model", preprocessingVersion: 1,
+            policy: policy, minimumScore: 0.99)
+        #expect(vecHits.count == 1)
+        #expect(vecHits.first?.excerpt == "Visual match · 100%")
+        await store.close()
+
+        // Confirm user_version advanced to 2 and a newer schema version fails closed.
+        var checkDB: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &checkDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        let verDB = try #require(checkDB)
+        var verStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(verDB, "PRAGMA user_version;", -1, &verStmt, nil) == SQLITE_OK)
+        #expect(sqlite3_step(verStmt) == SQLITE_ROW)
+        #expect(sqlite3_column_int(verStmt, 0) == ContentIndexStore.schemaVersion)
+        sqlite3_finalize(verStmt)
+        #expect(sqlite3_exec(verDB, "PRAGMA user_version = 99;", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(verDB)
+        #expect(throws: ContentIndexError.self) {
+            _ = try ContentIndexStore(databaseURL: dbURL)
+        }
+        try? FileManager.default.removeItem(at: dbURL)
+    }
+
+    @Test func statsPrefixPurgeDirectChildrenAndInodeChangeStayAccurate() async throws {
+        let root = try Self.makeTempDir("content-stats")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let docs = root.appending(path: "Docs", directoryHint: .isDirectory)
+        let sub = docs.appending(path: "Sub", directoryHint: .isDirectory)
+        let sibling = root.appending(path: "Docs2", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        let policy = FileSearchPolicy(
+            scopes: [docs.path, sibling.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+        let store = try ContentIndexStore(databaseURL: root.appending(path: "ContentIndex/content.sqlite"))
+
+        func writeFile(_ url: URL, _ content: String) throws -> ContentFileIdentity {
+            try Data(content.utf8).write(to: url)
+            return try #require(ContentFileIdentity.read(at: url))
+        }
+
+        let aURL = docs.appending(path: "a.txt")
+        let aID = try writeFile(aURL, "alpha document bytes")
+        let nestedURL = sub.appending(path: "nested.txt")
+        let nestedID = try writeFile(nestedURL, "nested bytes")
+        let sibURL = sibling.appending(path: "sib.txt")
+        let sibID = try writeFile(sibURL, "sibling bytes")
+        let emptyURL = docs.appending(path: "empty.txt")
+        let emptyID = try writeFile(emptyURL, "")
+        let bigURL = docs.appending(path: "big.txt")
+        let bigID = try writeFile(bigURL, "x")
+        let pendURL = docs.appending(path: "pend.txt")
+        let pendID = try writeFile(pendURL, "p")
+        let failURL = docs.appending(path: "bad.pdf")
+        let failID = try writeFile(failURL, "b")
+
+        try await store.replaceChunks(
+            path: aURL.path, identity: aID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            chunks: [ContentChunk(sourceKind: .text, text: "alpha document bytes")])
+        try await store.replaceVectors(
+            path: aURL.path, identity: aID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            embeddings: [ContentEmbeddingRecord(
+                sourceKind: .text, modelRevision: "m1", preprocessingVersion: 1, vector: [1, 0])])
+        try await store.replaceChunks(
+            path: nestedURL.path, identity: nestedID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            chunks: [ContentChunk(sourceKind: .text, text: "nested bytes")])
+        try await store.replaceChunks(
+            path: sibURL.path, identity: sibID, rootScope: sibling.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            chunks: [ContentChunk(sourceKind: .text, text: "sibling bytes")])
+        try await store.recordState(
+            path: emptyURL.path, identity: emptyID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            state: .skipped, skipReason: .empty)
+        try await store.recordState(
+            path: bigURL.path, identity: bigID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            state: .skipped, skipReason: .tooLarge)
+        try await store.recordState(
+            path: pendURL.path, identity: pendID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            state: .pending)
+        try await store.recordState(
+            path: failURL.path, identity: failID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            state: .failed, failureReason: "corrupt")
+
+        let stats = try await store.stats()
+        #expect(stats.indexedCount == 3)
+        #expect(stats.pendingCount == 1)
+        #expect(stats.skippedCount == 2)
+        #expect(stats.failedCount == 1)
+        #expect(stats.skipReasons == [.empty: 1, .tooLarge: 1])
+        #expect(stats.chunkCount == 3)
+        #expect(stats.vectorCount == 1)
+        #expect(stats.folderBytes[docs.path] == aID.byteSize + nestedID.byteSize)
+        #expect(stats.folderBytes[sibling.path] == sibID.byteSize)
+        #expect(stats.databaseBytes > 0)
+
+        // Direct children query excludes nested and sibling directories.
+        let direct = Set(try await store.indexedPaths(inFolder: docs.path))
+        #expect(direct == Set([aURL.path, emptyURL.path, bigURL.path, pendURL.path, failURL.path]))
+
+        // In-place overwrite on same inode clears stale vectors attached to old revision.
+        let handle = try FileHandle(forWritingTo: aURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(" updated".utf8))
+        try handle.close()
+        let updatedAID = try #require(ContentFileIdentity.read(at: aURL))
+        try await store.replaceChunks(
+            path: aURL.path, identity: updatedAID, rootScope: docs.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            chunks: [ContentChunk(sourceKind: .text, text: "alpha document bytes updated")])
+        #expect(try await !store.hasVectors(path: aURL.path, modelRevision: "m1", preprocessingVersion: 1))
+
+        // Empty prefix purge is a safe no-op; purging /Docs leaves /Docs2 intact.
+        try await store.purgePathPrefix("")
+        #expect(try await store.stats().indexedCount == 3)
+        try await store.purgePathPrefix(docs.path)
+        let afterPurge = try await store.stats()
+        #expect(afterPurge.indexedCount == 1)
+        #expect(afterPurge.folderBytes[sibling.path] == sibID.byteSize)
+        #expect(afterPurge.folderBytes[docs.path] == nil)
+        await store.deleteStore()
+    }
+
+    @Test func coordinatorQueuesPausedChangesPurgesDeletedAndRespectsBackoff() async throws {
+        let root = try Self.makeTempDir("content-queue-power")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope = root.appending(path: "Docs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: scope, withIntermediateDirectories: true)
+        let keepURL = scope.appending(path: "keep.txt")
+        let dropURL = scope.appending(path: "drop.txt")
+        try Data("Original harbor message".utf8).write(to: keepURL)
+        try Data("Temporary dock memo".utf8).write(to: dropURL)
+        let policy = FileSearchPolicy(
+            scopes: [scope.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+        let store = try ContentIndexStore(databaseURL: root.appending(path: "ContentIndex/content.sqlite"))
+
+        final class Box: @unchecked Sendable {
+            var state = ContentIndexCoordinator.SystemState(isLowPowerModeEnabled: true, thermalState: .nominal, isOnACPower: true)
+        }
+        let box = Box()
+        let coordinator = ContentIndexCoordinator(store: store, systemStateProvider: { box.state })
+
+        // Low power, serious thermal, and battery-only throttle cleanly.
+        #expect(await coordinator.throttleReason(allowBattery: false) == .lowPowerMode)
+        let throttled = await coordinator.indexPass(policy: policy, respectThrottle: true)
+        #expect(throttled.indexedCount == 0)
+
+        box.state = .init(isLowPowerModeEnabled: false, thermalState: .serious, isOnACPower: true)
+        #expect(await coordinator.throttleReason(allowBattery: true) == .thermal)
+
+        box.state = .init(isLowPowerModeEnabled: false, thermalState: .nominal, isOnACPower: false)
+        #expect(await coordinator.throttleReason(allowBattery: false) == .onBattery)
+        #expect(await coordinator.throttleReason(allowBattery: true) == nil)
+
+        // AC recovery indexes both files.
+        box.state = .init(isLowPowerModeEnabled: false, thermalState: .nominal, isOnACPower: true)
+        let initial = await coordinator.indexPass(policy: policy, respectThrottle: true)
+        #expect(initial.indexedCount == 2)
+
+        // Pause, queue change event, delete one file and rewrite the other.
+        await coordinator.setPaused(true)
+        try FileManager.default.removeItem(at: dropURL)
+        try Data("Updated lantern message".utf8).write(to: keepURL, options: .atomic)
+        _ = await coordinator.refreshFolders([scope.path + "/"], policy: policy)
+        #expect(await coordinator.queuedFolderCount() == 1)
+        #expect(await coordinator.stats().indexedCount == 2)
+
+        // Resume drains queue, purges deleted file, and refreshes modified file.
+        await coordinator.setPaused(false)
+        let afterResume = await coordinator.refreshFolders([], policy: policy)
+        #expect(await coordinator.queuedFolderCount() == 0)
+        #expect(afterResume.indexedCount == 1)
+        #expect(await coordinator.search(query: "dock memo", policy: policy).isEmpty)
+        #expect(await coordinator.search(query: "lantern", policy: policy).count == 1)
+
+        // Clearing policy drops any queued events.
+        await coordinator.setPaused(true)
+        _ = await coordinator.refreshFolders([scope.path], policy: policy)
+        #expect(await coordinator.queuedFolderCount() == 1)
+        await coordinator.applyPolicy(nil)
+        #expect(await coordinator.queuedFolderCount() == 0)
+        await store.deleteStore()
+    }
+
+    @Test func coordinatorVectorBackfillHandlesRenamedFileWithoutDuplicateChunks() async throws {
+        let root = try Self.makeTempDir("content-backfill")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope = root.appending(path: "Docs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: scope, withIntermediateDirectories: true)
+        let original = scope.appending(path: "first.txt")
+        let renamed = scope.appending(path: "second.txt")
+        try Data("Mountain pass field report".utf8).write(to: original)
+        let policy = FileSearchPolicy(
+            scopes: [scope.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+        let store = try ContentIndexStore(databaseURL: root.appending(path: "ContentIndex/content.sqlite"))
+        let coordinator = ContentIndexCoordinator(store: store)
+
+        let noVecStats = await coordinator.indexPass(policy: policy, respectThrottle: false)
+        #expect(noVecStats.indexedCount == 1)
+        #expect(noVecStats.chunkCount == 1)
+        #expect(noVecStats.vectorCount == 0)
+
+        try FileManager.default.moveItem(at: original, to: renamed)
+        let provider = ContentEmbeddingProvider(modelRevision: "test-v1", preprocessingVersion: 1) { _, chunks in
+            chunks.map { chunk in
+                ContentEmbeddingRecord(
+                    sourceKind: chunk.sourceKind, modelRevision: "test-v1", preprocessingVersion: 1,
+                    vector: [0.6, 0.8], location: chunk.location, excerpt: chunk.excerpt)
+            }
+        }
+        let backfilled = await coordinator.indexPass(
+            policy: policy, respectThrottle: false, embeddingProvider: provider)
+        #expect(backfilled.indexedCount == 1)
+        #expect(backfilled.chunkCount == 1)
+        #expect(backfilled.vectorCount == 1)
+        #expect(try await store.hasVectors(path: renamed.path, modelRevision: "test-v1", preprocessingVersion: 1))
+        await store.deleteStore()
+    }
+
+    @Test func extractorBoundsHugeSingleLineAndMatchesExcerptSemantics() {
+        let config = ContentExtractor.Configuration(maxLinesPerChunk: 40, maxChunkCharacters: 1_000)
+        let words = (0..<600).map { "token\($0)" }.joined(separator: " ")
+        let chunks = ContentExtractor.chunkText(words, kind: .text, configuration: config)
+        #expect(chunks.count > 1)
+        for chunk in chunks {
+            #expect(chunk.text.count <= 1_001)
+        }
+        let reassembled = chunks.map(\.text).joined()
+        #expect(reassembled == words)
+
+        // Unbroken line with no spaces also splits cleanly without dropping characters.
+        let solid = String(repeating: "é", count: 2_500)
+        let solidChunks = ContentExtractor.chunkText(solid, kind: .text, configuration: config)
+        #expect(solidChunks.count == 3)
+        #expect(solidChunks.map(\.text).joined() == solid)
+        #expect(solidChunks[0].location.byteOffset == 0)
+        #expect(solidChunks[1].location.byteOffset == Int64(solidChunks[0].text.utf8.count))
+
+        // makeExcerpt matches whitespace-collapsing semantics including short bounds and unicode.
+        let samples: [(String, Int, String)] = [
+            ("", 10, ""),
+            ("   \n\t  ", 10, ""),
+            ("  hello   world\nagain ", 40, "hello world again"),
+            ("hello world", 5, "hell…"),
+            ("hello   ", 5, "hello"),
+            ("a  b", 3, "a b"),
+            ("a  b", 2, "a…"),
+            ("ab", 1, "a…"),
+            ("abc", 0, "")
+        ]
+        for (input, maxLen, expected) in samples {
+            #expect(ContentChunk.makeExcerpt(from: input, maxLength: maxLen) == expected)
+        }
     }
 }

@@ -8,6 +8,7 @@ struct AppPickerPopover: View {
 
     @Environment(AppIndex.self) private var appIndex
     @State private var query = ""
+    @State private var hoveredID: AppEntry.ID?
 
     private var candidates: [AppEntry] {
         (query.isEmpty ? appIndex.apps : appIndex.matches(query))
@@ -17,14 +18,14 @@ struct AppPickerPopover: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TextField("Search apps…", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(Theme.Spacing.md)
-            Divider()
+            SettingsFilterField(prompt: "Search apps…", query: $query)
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, Theme.Spacing.sm + 2)
+            SettingsHairline()
             ScrollView {
                 LazyVStack(spacing: 1) {
                     ForEach(candidates) { app in
-                        row(title: app.name, icon: app.icon) {
+                        row(app) {
                             if let id = app.bundleID { onSelect(id) }
                         }
                     }
@@ -35,20 +36,27 @@ struct AppPickerPopover: View {
         .frame(width: 220, height: 240)
     }
 
-    private func row(title: String, icon: NSImage, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func row(_ app: AppEntry, action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous)
+        return Button(action: action) {
             HStack(spacing: Theme.Spacing.lg) {
-                Image(nsImage: icon).resizable()
-                    .frame(width: 20, height: 20)
-                Text(title)
+                Image(nsImage: app.icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: SettingsListMetrics.iconSize, height: SettingsListMetrics.iconSize)
+                Text(app.name)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.vertical, Theme.Spacing.sm)
-            .contentShape(Rectangle())
+            .background(hoveredID == app.id ? Theme.Colors.rowHover : Color.clear, in: shape)
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
+        .onHover { isHovering in
+            hoveredID = isHovering ? app.id : (hoveredID == app.id ? nil : hoveredID)
+        }
     }
 }
 

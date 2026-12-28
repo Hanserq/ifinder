@@ -1,10 +1,12 @@
+import AVFoundation
 import FileIndexing
 import Foundation
+import os
 import SceneSearch
 
 /// Main-app owner of the opt-in persistent SQLite FTS5 content & video scene index.
 /// Keeps `content.sqlite` aligned with `FileSearchPolicy`, runs bounded background extraction
-/// (text, code, PDF pages, image OCR, and local video scenes via `SceneEngine`), and never
+/// (text, PDF pages, image OCR, and local video scenes via `SceneEngine`), and never
 /// downloads models or reads cloud placeholders.
 @MainActor
 @Observable
@@ -34,6 +36,9 @@ final class ContentIndexService {
     @ObservationIgnored private var store: ContentIndexStore?
     @ObservationIgnored private var coordinator: ContentIndexCoordinator?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var deletionTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingFolders = Set<String>()
     @ObservationIgnored private var powerRetryTask: Task<Void, Never>?
     @ObservationIgnored private var activePolicy: FileSearchPolicy?
     @ObservationIgnored private var isEnabled = false
@@ -41,7 +46,7 @@ final class ContentIndexService {
     @ObservationIgnored private var modelPath = ""
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private let databaseURL: URL
-    @ObservationIgnored private let sceneEngine = SceneEngine()
+    @ObservationIgnored private let sceneEngine = SceneEngine(configuration: .persistentVisionFallback)
     @ObservationIgnored let gemmaEngine = EmbeddingGemmaEngine()
     @ObservationIgnored private var activeWeights: EmbeddingGemmaEngine.WeightPair?
     @ObservationIgnored private let maxVideosPerPass = 5_000
@@ -55,6 +60,18 @@ final class ContentIndexService {
     }
 
     func apply(enabled: Bool, policy: FileSearchPolicy, modelPath: String, allowBattery: Bool = false) {
+        // A rapid disable/re-enable must wait until the previous store has finished removal.
+        if let deletionTask, enabled, !policy.roots.isEmpty {
+            revision &+= 1
+            let ticket = revision
+            Task { [weak self] in
+                await deletionTask.value
+                guard let self, self.revision == ticket else { return }
+                self.deletionTask = nil
+                self.apply(enabled: enabled, policy: policy, modelPath: modelPath, allowBattery: allowBattery)
+            }
+            return
+        }
         self.modelPath = modelPath
         let batteryChanged = self.allowBattery != allowBattery
         self.allowBattery = allowBattery
@@ -94,9 +111,11 @@ final class ContentIndexService {
                 status.estimatedRemainingSeconds = nil
                 status.currentItemName = nil
                 status.lastError = nil
-                Task {
-                    await coordinator?.purgeAll()
-                    await store?.deleteStore()
+                if let store {
+                    deletionTask = Task {
+                        await coordinator?.purgeAll()
+                        await store.deleteStore()
+                    }
                 }
             }
             return
@@ -104,23 +123,11 @@ final class ContentIndexService {
 
         ensureOpen()
         guard let coordinator else { return }
-        if policyChanged {
+        if policyChanged || enabledChanged || weightsChanged || batteryChanged {
             cancelActiveWork()
             let ticket = revision
             Task { [weak self] in
                 await coordinator.applyPolicy(policy)
-                guard let self, self.revision == ticket else { return }
-                self.status.stats = await coordinator.stats()
-                if !self.status.isPaused {
-                    self.startPass(policy: policy, ticket: ticket)
-                }
-            }
-        } else if enabledChanged
-            || (weightsChanged && weights != nil && !status.isPaused)
-            || (batteryChanged && !status.isPaused && scanTask == nil)
-        {
-            let ticket = revision
-            Task { [weak self] in
                 await coordinator.loadPersistedPause()
                 guard let self, self.revision == ticket else { return }
                 let paused = await coordinator.isPaused()
@@ -154,7 +161,7 @@ final class ContentIndexService {
             return
         }
         status.isPaused = paused
-        if paused { cancelActiveWork() }
+        if paused { cancelActiveWork(clearPendingFolders: false) }
         let ticket = revision
         Task { [weak self] in
             await coordinator.setPaused(paused)
@@ -192,67 +199,128 @@ final class ContentIndexService {
     }
 
     func refreshFolders(_ folders: [String]) {
-        guard isEnabled, !status.isPaused, let policy = activePolicy, !policy.roots.isEmpty,
-            let coordinator, scanTask == nil, !folders.isEmpty
-        else { return }
+        guard isEnabled, !folders.isEmpty else { return }
+        // Retain change events while paused (bounded) so resume picks up modified/deleted paths.
+        for folder in folders where !folder.isEmpty && pendingFolders.count < ContentIndexCoordinator.maxQueuedFolders {
+            pendingFolders.insert(folder)
+        }
+        guard !status.isPaused else { return }
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh() {
+        guard scanTask == nil, !pendingFolders.isEmpty, let policy = activePolicy, !policy.roots.isEmpty,
+            let coordinator, !status.isPaused else { return }
+        refreshTask?.cancel()
         let ticket = revision
-        Task { [weak self] in
-            let updated = await coordinator.refreshFolders(folders, policy: policy)
-            guard let self, self.revision == ticket else { return }
+        refreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard let self, !Task.isCancelled, self.revision == ticket, self.scanTask == nil else { return }
+            if await coordinator.shouldThrottle(allowBattery: self.allowBattery) {
+                self.schedulePowerRetry(policy: policy, ticket: ticket)
+                return
+            }
+            guard !Task.isCancelled, self.revision == ticket else { return }
+            let folders = Array(self.pendingFolders)
+            self.pendingFolders.removeAll()
+            let provider = self.activeWeights.map { self.gemmaEngine.contentProvider(weights: $0) }
+            let updated = await coordinator.refreshFolders(
+                folders, policy: policy, maxFiles: .max, embeddingProvider: provider)
+            guard !Task.isCancelled, self.revision == ticket else { return }
             self.status.stats = updated
+            // Directory-level FSEvents can cover newly added subfolders and videos.
+            // Coalesce them into one change-aware pass after the cheap direct refresh.
+            self.startPass(policy: policy, ticket: ticket)
         }
     }
 
     func search(query: String, filter: FileSearchFilter) async -> [FileSearchResult] {
-        guard isEnabled, let policy = activePolicy, !policy.roots.isEmpty,
-            let coordinator
-        else { return [] }
+        guard isEnabled, let policy = activePolicy, !policy.roots.isEmpty, let coordinator else { return [] }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, !trimmed.contains("/"), trimmed != "~" else { return [] }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-
+        let kinds = Self.acceptedKinds(for: filter)
+        guard !kinds.isEmpty else { return [] }
+        let ticket = revision
+        let lexicalHits = await coordinator.search(
+            query: trimmed, policy: policy, limit: 40, momentsPerVideo: 9, kinds: kinds)
+        guard !Task.isCancelled, ticket == revision else { return [] }
         var semanticHits: [ContentSearchHit] = []
-        if (filter == .all || filter == .video),
-            let weights = activeWeights ?? EmbeddingGemmaEngine.resolveWeights(customFolder: modelPath),
-            status.stats.vectorCount > 0
-        {
-            if let queryVector = try? await gemmaEngine.embedQuery(trimmed, weights: weights),
-                !Task.isCancelled
-            {
+        if let weights = activeWeights, status.stats.vectorCount > 0, trimmed.count >= 3 {
+            do {
+                let queryVector = try await gemmaEngine.embedQuery(trimmed, weights: weights)
+                guard !Task.isCancelled, ticket == revision else { return [] }
                 let raw = await coordinator.searchVectors(
                     queryVector: queryVector,
                     modelRevision: EmbeddingGemmaEngine.modelRevision,
                     preprocessingVersion: EmbeddingGemmaEngine.preprocessingVersion,
                     policy: policy,
-                    minimumScore: 0.55,
-                    limit: 40)
-                if let topScore = raw.first?.score {
-                    let cutoff = max(0.55, topScore - 0.08)
-                    semanticHits = raw.filter { $0.score >= cutoff }
-                }
+                    minimumScore: 0.63,
+                    limit: 40,
+                    momentsPerVideo: 9,
+                    kinds: kinds)
+                guard !Task.isCancelled, ticket == revision else { return [] }
+                semanticHits = Self.filteredSemanticHits(raw, hasLexicalMatch: !lexicalHits.isEmpty)
                 status.modelStatus = Self.describeModelStatus(
                     modelPath: modelPath, weights: weights, isLoaded: true)
+            } catch is CancellationError {
+                return []
+            } catch let error as EmbeddingGemmaEngine.WeightError {
+                status.lastError = error.localizedDescription
+                status.modelStatus = "EmbeddingGemma 2 verification failed · Vision OCR & FTS5 active"
+            } catch {
+                status.modelStatus = Self.describeModelStatus(
+                    modelPath: modelPath, weights: weights, isLoaded: false)
             }
         }
+        guard !Task.isCancelled, ticket == revision, isEnabled else { return [] }
+        return Self.mergedResults(lexical: lexicalHits, semantic: semanticHits)
+    }
 
-        let lexicalHits = await coordinator.search(query: trimmed, policy: policy, limit: 25)
-        var combined: [ContentSearchHit] = []
-        var seen = Set<String>()
-        for hit in semanticHits + lexicalHits {
-            guard Self.accepts(sourceKind: hit.sourceKind, filter: filter) else { continue }
-            guard seen.insert(hit.filePath).inserted else { continue }
-            combined.append(hit)
-            if combined.count >= 40 { break }
+    /// Cosine scores are similarities, not calibrated probabilities. A weak nearest neighbor
+    /// is not evidence of a match. Preserve literal hits ahead of every model-only result.
+    nonisolated static func filteredSemanticHits(
+        _ hits: [ContentSearchHit], hasLexicalMatch: Bool
+    ) -> [ContentSearchHit] {
+        let floor = hasLexicalMatch ? 0.70 : 0.63
+        let best = hits.map(\.score).max() ?? 0
+        let cutoff = max(floor, best - 0.09)
+        return hits.filter { $0.score >= cutoff }
+    }
+
+    nonisolated static func mergedResults(
+        lexical: [ContentSearchHit], semantic: [ContentSearchHit]
+    ) -> [FileSearchResult] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var order: [String] = []
+        var grouped: [String: [ContentSearchHit]] = [:]
+        for hit in lexical + semantic {
+            if let existing = grouped[hit.filePath], let first = existing.first {
+                guard hit.identity == first.identity,
+                    let timestamp = hit.location.preferredVideoMS,
+                    existing.count < 9,
+                    !existing.contains(where: {
+                        guard let time = $0.location.preferredVideoMS else { return true }
+                        return abs(time - timestamp) <= 1_000
+                    })
+                else { continue }
+            } else {
+                guard order.count < 40 else { continue }
+                order.append(hit.filePath)
+            }
+            grouped[hit.filePath, default: []].append(hit)
         }
-        return combined.map { hit in
-            let url = URL(filePath: hit.filePath, directoryHint: .notDirectory)
+        return order.compactMap { path in
+            guard let hits = grouped[path] else { return nil }
+            let url = URL(filePath: path, directoryHint: .notDirectory)
             var result = FileSearchResult(url: url, isDirectory: false, homeDirectory: home)
-            result.moment = FileSearchResult.Moment(
-                startMS: hit.location.preferredVideoMS ?? 0,
-                excerpt: hit.excerpt,
-                source: hit.sourceKind.displayLabel,
-                pageNumber: hit.location.pageNumber,
-                lineNumber: hit.location.lineNumber)
+            let moments = hits.map { hit in
+                FileSearchResult.Moment(
+                    startMS: hit.location.preferredVideoMS ?? 0, excerpt: hit.excerpt,
+                    source: hit.sourceKind.displayLabel, pageNumber: hit.location.pageNumber,
+                    lineNumber: hit.location.lineNumber)
+            }
+            result.moment = moments.first
+            result.additionalMoments = moments.dropFirst().sorted { $0.startMS < $1.startMS }
             return result
         }
     }
@@ -269,12 +337,15 @@ final class ContentIndexService {
         }
     }
 
-    private func cancelActiveWork() {
+    private func cancelActiveWork(clearPendingFolders: Bool = true) {
         revision &+= 1
         scanTask?.cancel()
         scanTask = nil
         powerRetryTask?.cancel()
         powerRetryTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        if clearPendingFolders { pendingFolders.removeAll() }
         status.isRunning = false
         status.isIndexingVideo = false
         status.waitingForACPower = false
@@ -298,7 +369,8 @@ final class ContentIndexService {
     }
 
     private func startPass(policy: FileSearchPolicy, ticket: Int) {
-        guard let coordinator, isEnabled, !status.isPaused else { return }
+        guard let coordinator, revision == ticket, isEnabled, !status.isPaused, scanTask == nil else { return }
+        pendingFolders.removeAll()
         powerRetryTask?.cancel()
         powerRetryTask = nil
         status.waitingForACPower = false
@@ -324,6 +396,7 @@ final class ContentIndexService {
                     self.status.isRunning = false
                     self.status.isIndexingVideo = false
                     self.status.currentItemName = nil
+                    if !stoppedForPower { self.scheduleRefresh() }
                     if !stoppedForPower {
                         self.status.estimatedRemainingSeconds = nil
                     }
@@ -342,10 +415,22 @@ final class ContentIndexService {
             }
 
             let fileStart = Date()
+            let lastEmitTime = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: 0)
             let fileStats = await coordinator.indexPass(
                 policy: policy,
                 allowBattery: allowBattery,
+                embeddingProvider: weights.map { gemmaEngine.contentProvider(weights: $0) },
+                processAllBatches: true,
                 onProgress: { [weak self] done, total, currentName in
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let shouldEmit = lastEmitTime.withLock { previous in
+                        if done <= 1 || done >= total || now - previous >= 0.1 {
+                            previous = now
+                            return true
+                        }
+                        return false
+                    }
+                    guard shouldEmit else { return }
                     let elapsed = Date().timeIntervalSince(fileStart)
                     let remaining = max(0, total - done)
                     let eta: Int? = done >= 1 && remaining > 0
@@ -401,6 +486,7 @@ final class ContentIndexService {
             }
 
             let activeEngine: SceneEngine
+            let shortClipEngine: SceneEngine
             if let weights {
                 await MainActor.run { [weak self] in
                     guard let self, self.revision == ticket else { return }
@@ -415,15 +501,8 @@ final class ContentIndexService {
                             modelPath: self.modelPath, weights: weights, isLoaded: true)
                     }
                     let embedder = GemmaSceneEmbedder(engine: gemmaEngine, weights: weights)
-                    activeEngine = SceneEngine(
-                        configuration: SceneEngineConfiguration(
-                            sampleIntervalMS: 3_000,
-                            maxSamples: 240,
-                            maxFrameDimension: 512,
-                            skipVisionAnalysis: true,
-                            skipDuplicateFrames: true,
-                            useFastDecoding: true),
-                        embedder: embedder)
+                    activeEngine = SceneEngine(configuration: .persistentIndex, embedder: embedder)
+                    shortClipEngine = SceneEngine(configuration: .persistentShortClip, embedder: embedder)
                 } catch {
                     await MainActor.run { [weak self] in
                         guard let self, self.revision == ticket else { return }
@@ -432,9 +511,11 @@ final class ContentIndexService {
                             modelPath: self.modelPath, weights: weights, isLoaded: false)
                     }
                     activeEngine = sceneEngine
+                    shortClipEngine = SceneEngine(configuration: .persistentShortClip)
                 }
             } else {
                 activeEngine = sceneEngine
+                shortClipEngine = SceneEngine(configuration: .persistentShortClip)
             }
 
             let videoStart = Date()
@@ -471,7 +552,11 @@ final class ContentIndexService {
                     path: video.path, identity: video.identity, rootScope: video.rootScope,
                     policy: policy, state: .pending)
                 do {
-                    let detailed = try await activeEngine.indexDetailed(video: url) { [weak self] done, total, skipped in
+                    let durationAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+                    let durationSeconds = (try? await durationAsset.load(.duration)).map(CMTimeGetSeconds) ?? .infinity
+                    let isShortClip = durationSeconds.isFinite && durationSeconds > 0 && durationSeconds <= 30
+                    let engineForVideo = isShortClip ? shortClipEngine : activeEngine
+                    let detailed = try await engineForVideo.indexDetailed(video: url) { [weak self] done, total, skipped in
                         Task { @MainActor [weak self] in
                             guard let self, self.revision == ticket else { return }
                             self.status.frameDone = done
@@ -581,16 +666,14 @@ final class ContentIndexService {
         return chunks
     }
 
-    private nonisolated static func accepts(sourceKind: ContentSourceKind, filter: FileSearchFilter) -> Bool {
+    private nonisolated static func acceptedKinds(for filter: FileSearchFilter) -> Set<ContentSourceKind> {
         switch filter {
-        case .all: true
-        case .documents: sourceKind == .text || sourceKind == .code || sourceKind == .pdfPage
-        case .images: sourceKind == .imageOCR
-        case .video:
-            sourceKind == .videoOCR || sourceKind == .videoLabel || sourceKind == .videoSemantic
-                || sourceKind == .transcript
-        case .audio: sourceKind == .transcript
-        case .folders, .archives: false
+        case .all: [.text, .pdfPage, .imageOCR, .imageSemantic, .videoOCR, .videoLabel, .videoSemantic, .transcript]
+        case .documents: [.text, .pdfPage]
+        case .images: [.imageOCR, .imageSemantic]
+        case .video: [.videoOCR, .videoLabel, .videoSemantic, .transcript]
+        case .audio: [.transcript]
+        case .folders, .archives: []
         }
     }
 
@@ -605,7 +688,7 @@ final class ContentIndexService {
         }
         let trimmed = modelPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return "Download EmbeddingGemma 2 below for visual video search · Vision OCR & FTS5 active"
+            return "Download EmbeddingGemma 2 for semantic search · Vision OCR & FTS5 active"
         }
         return "EmbeddingGemma 2 GGUF + mmproj not found in folder · Vision OCR & FTS5 active"
     }

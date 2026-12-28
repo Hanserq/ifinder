@@ -4,6 +4,10 @@ import SwiftUI
 struct WindowLayoutDisplayTabs: View {
     let draft: WindowLayoutDraft
     let displays: [WindowLayoutDisplay]
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
 
     var body: some View {
         HStack(spacing: Theme.Spacing.xs) {
@@ -15,6 +19,11 @@ struct WindowLayoutDisplayTabs: View {
     }
 
     private func tab(_ display: WindowLayoutDisplay, ordinal: Int) -> some View {
+        let style = SettingsSurfaceStyle(
+            isDark: scheme == .dark,
+            highContrast: contrast == .increased,
+            reduceTransparency: reduceTransparency,
+            depth: depth)
         let isSelected = draft.selectedDisplayUUID == display.uuid
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.menu, style: .continuous)
         return Button {
@@ -25,8 +34,11 @@ struct WindowLayoutDisplayTabs: View {
                 .monospacedDigit()
                 .foregroundStyle(isSelected ? Theme.Colors.textPrimary : Theme.Colors.textSecondary)
                 .frame(width: Theme.Size.layoutDisplayTab, height: Theme.Size.layoutDisplayTab)
-                .background(shape.fill(Theme.Colors.controlSurface))
-                .overlay(shape.stroke(isSelected ? Color.accentColor : Theme.Colors.border))
+                .background(style.controlFill, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        isSelected ? Color.accentColor : style.hairlineColor,
+                        lineWidth: isSelected ? 1 : style.hairlineWidth))
                 .contentShape(shape)
         }
         .buttonStyle(.plain)

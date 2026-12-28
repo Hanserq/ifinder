@@ -28,12 +28,13 @@ struct SnippetsSettingsView: View {
                     } label: {
                         HStack(alignment: .center, spacing: Theme.Spacing.lg) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Theme.Colors.warning)
                                 .frame(width: SettingsListMetrics.iconSize)
                             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                                 Text("Check “\(Permissions.appControlName)” for keyword expansion.")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(Theme.Colors.warning)
                                 Text("Launcher search still works.")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -58,15 +59,17 @@ struct SnippetsSettingsView: View {
             }
             .settingsEnabled(settings.snippetsEnabled)
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.snippets)
     }
 
     private var library: some View {
         Section {
             if sortedSnippets.isEmpty {
-                Text(snippetsStore.state == .loading ? "Loading snippets…" : "No snippets yet.")
-                    .foregroundStyle(.secondary)
+                SettingsEmptyState(
+                    systemImage: "text.quote",
+                    title: snippetsStore.state == .loading ? "Loading snippets…" : "No snippets yet.",
+                    tint: SettingsTab.snippets.tint)
             } else {
                 ForEach(sortedSnippets) { record in
                     SnippetSettingsRow(
@@ -104,19 +107,21 @@ struct SnippetsSettingsView: View {
     private var libraryNotices: some View {
         if case .failed(let message) = snippetsStore.state {
             noticeSection(
-                String(localized: "Couldn’t load the snippet library"), message, tint: .orange,
+                String(localized: "Couldn’t load the snippet library"), message,
+                tint: Theme.Colors.warning,
                 retryHint: String(localized: "Tries to load the snippet library again."))
         }
 
         if !snippetsStore.issues.isEmpty {
             noticeSection(
-                snippetIssueTitle, snippetIssueMessage, tint: .orange,
+                snippetIssueTitle, snippetIssueMessage, tint: Theme.Colors.warning,
                 retryHint: String(localized: "Reloads snippet files after you fix them on disk."))
         }
 
         if let operationError = snippetsStore.operationError {
             noticeSection(
-                String(localized: "The snippet operation failed"), operationError, tint: .red,
+                String(localized: "The snippet operation failed"), operationError,
+                tint: Theme.Colors.destructive,
                 retryHint: nil)
         }
     }
@@ -175,6 +180,8 @@ private struct SnippetSettingsRow: View {
 
             Button(action: onEdit) {
                 Image(systemName: "pencil")
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Edit Snippet")
@@ -182,7 +189,9 @@ private struct SnippetSettingsRow: View {
 
             Button(action: onDelete) {
                 Image(systemName: "trash")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.Colors.destructive)
+                    .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Delete Snippet")

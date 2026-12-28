@@ -54,7 +54,9 @@ private struct DisabledAppRow: View {
         LabeledContent {
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Stop excluding \(name)")
@@ -64,6 +66,8 @@ private struct DisabledAppRow: View {
             } icon: {
                 Image(nsImage: icon)
                     .resizable()
+                    .renderingMode(.original)
+                    .interpolation(.high)
                     .frame(width: SettingsListMetrics.iconSize, height: SettingsListMetrics.iconSize)
             }
         }

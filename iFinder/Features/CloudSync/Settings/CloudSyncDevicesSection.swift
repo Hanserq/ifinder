@@ -10,12 +10,7 @@ struct CloudSyncDevicesSection: View {
     var body: some View {
         Section {
             LabeledContent {
-                Text("This Mac")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, Theme.Spacing.sm)
-                    .padding(.vertical, Theme.Spacing.xxs)
-                    .background(.quaternary, in: Capsule())
+                SettingsStatusBadge(title: String(localized: "This Mac"))
             } label: {
                 TextField("Name", text: $name, prompt: Text("Name"))
                     .labelsHidden()

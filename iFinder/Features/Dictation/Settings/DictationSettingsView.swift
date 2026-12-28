@@ -22,11 +22,11 @@ struct DictationSettingsView: View {
                 if microphoneAccess != .authorized {
                     HStack(alignment: .center, spacing: Theme.Spacing.lg) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Theme.Colors.warning)
                             .frame(width: SettingsListMetrics.iconSize)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                             Text("Microphone access required")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Theme.Colors.warning)
                             Text("Needed to record your dictation.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -75,7 +75,7 @@ struct DictationSettingsView: View {
                                         """)
                         )
                         .font(.caption)
-                        .foregroundStyle(issue == nil ? Color.secondary : Color.orange)
+                        .foregroundStyle(issue == nil ? Color.secondary : Theme.Colors.warning)
                     }
                     Toggle(isOn: $settings.dictationPlaysSounds) {
                         SettingsRowTitle(.dictationCommands, "Play sounds")
@@ -197,7 +197,7 @@ struct DictationSettingsView: View {
 
             }
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.dictation)
         .onAppear {
             microphoneAccess = Permissions.microphoneAccess()

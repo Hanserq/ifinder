@@ -16,7 +16,7 @@ struct ApplicationsSettingsView: View {
                 emptyMessage: LocalizedStringResource("applications-empty", defaultValue: "Nothing here yet.")
             )
         }
-        .formStyle(.grouped)
+        .settingsFormChrome()
         .settingsScrollTarget(.applications)
         .releasesFocusOnOutsideClick()
     }

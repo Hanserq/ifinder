@@ -21,18 +21,21 @@ struct ClockSettings: View {
                         } label: {
                             Label("Move Up", systemImage: "chevron.up")
                         }
+                        .controlSize(.small)
                         .disabled(index == 0)
                         Button {
                             settings.widgetLayout.zones.swapAt(index, index + 1)
                         } label: {
                             Label("Move Down", systemImage: "chevron.down")
                         }
+                        .controlSize(.small)
                         .disabled(index + 1 == zones.count)
                         Button {
                             settings.widgetLayout.zones.removeAll { $0 == id }
                         } label: {
                             Label("Remove", systemImage: "minus.circle")
                         }
+                        .controlSize(.small)
                         .disabled(zones.count == 1)
                     }
                     .labelStyle(.iconOnly)

@@ -12,8 +12,7 @@ struct ChatPresetsSection: View {
         Section {
             ForEach(store.presets) { preset in
                 SettingsRow(title: preset.name, subtitle: modelTitle(of: preset)) {
-                    SymbolImage(name: preset.symbol, size: Self.iconSize)
-                        .frame(width: Theme.Size.settingsRowIcon)
+                    SettingsSymbolTile(symbol: preset.symbol, tint: SettingsTab.ai.tint)
                 } trailing: {
                     editButton(for: preset)
                     deleteButton(for: preset)
@@ -55,6 +54,8 @@ struct ChatPresetsSection: View {
             editing = ChatPresetEditRequest(preset: preset)
         } label: {
             SymbolImage(name: "pencil", size: Self.iconSize)
+                .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Edit \(preset.name)")
@@ -67,6 +68,8 @@ struct ChatPresetsSection: View {
         } label: {
             SymbolImage(name: "trash", size: Self.iconSize)
                 .foregroundStyle(Theme.Colors.destructive)
+                .frame(width: Theme.Size.settingsRowButton, height: Theme.Size.settingsRowButton)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Delete \(preset.name)")

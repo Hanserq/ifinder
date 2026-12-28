@@ -62,6 +62,25 @@ final class AppCore {
     let nsfwModels = NSFWModelManager()
     let fileSearchHistory = FileSearchHistoryStore()
     let privateVault = PrivateVaultService()
+    @ObservationIgnored private var vaultIdleTask: Task<Void, Never>?
+    private func watchVaultIdleTime() {
+        vaultIdleTask?.cancel()
+        vaultIdleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                guard let self else { return }
+                guard self.privateVault.status.isUnlocked || self.privateVaultViewer.isOpen else { continue }
+                let events: [CGEventType] = [.keyDown, .mouseMoved, .leftMouseDown, .rightMouseDown,
+                    .scrollWheel, .leftMouseDragged, .flagsChanged]
+                if events.allSatisfy({
+                    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) >= 300
+                }) {
+                    self.privateVault.lock()
+                }
+            }
+        }
+    }
+
     let privateVaultViewer = PrivateVaultViewerController()
     @ObservationIgnored private(set) lazy var vaultScanner = NSFWContentScanner(
         gemmaEngine: contentIndex.gemmaEngine,
@@ -461,13 +480,24 @@ final class AppCore {
                 self.contentIndex.purgePath(path, isDirectory: isDirectory)
                 self.videoScenes.forgetPath(path, isDirectory: isDirectory)
                 self.fileSearchHistory.removePrefix(path: path)
+                let removed = self.favorites.files(homeDirectory: FileManager.default.homeDirectoryForCurrentUser)
+                    .filter { $0.id == path || (isDirectory && $0.id.hasPrefix(path + "/")) }
+                self.favorites.remove(keys: Set(removed.map(\.favoriteKey)))
+                self.fileSearch.refresh(clearResults: true)
+                self.fileIndexer.rebuild()
+                FilePreviewThumbnail.purgePreviews()
+                ImageThumbnail.purgePreviews()
+                VideoFrameThumbnailCache.purge()
             }
             privateVault.onOpenViewer = { [weak self] key, title, fileName, payload in
                 guard let self else { return }
                 self.privateVaultViewer.show(
                     key: key, title: title, fileName: fileName, payload: payload, activation: self.activationPolicy)
             }
+            watchVaultIdleTime()
             privateVault.onLocked = { [weak self] in
+                self?.palette.resetVaultNavigation()
+                if self?.palette.mode == .privateVault { self?.palette.returnToLauncher(clearQuery: true) }
                 self?.privateVaultViewer.close()
                 self?.vaultScanner.clearResults()
             }

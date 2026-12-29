@@ -7,6 +7,8 @@ enum ImageThumbnail {
         rowBytes: 8 * 1024 * 1024, previewBytes: 8 * 1024 * 1024)
 
     /// Frees the preview bitmaps on dismiss; row thumbnails stay warm for a re-open.
+    static func purgeAll() { cache.purgeAll() }
+
     static func purgePreviews() {
         cache.purgePreviews()
     }

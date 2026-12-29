@@ -1,4 +1,5 @@
 import AppKit
+import FileIndexing
 
 /// The main app's side of Settings: it starts Settings' own process and serves it while it runs.
 @MainActor
@@ -8,11 +9,28 @@ final class SettingsProcessController {
         var diagnostics: HyperKeyDiagnostics?
     }
 
+    private static let maxPageBytes = 4 << 20
+    private static let maxSinglePageBytes = 28 << 20
+
     private unowned let core: AppCore
     private let vaultImports = VaultImportCoordinator()
     private var link: ProcessLink<SettingsWire.ToSettings, SettingsWire.ToMainApp>?
     private var mirror: SharedStateMirror?
+    @Observable
+    final class Selection {
+        var tab: SettingsTab = .general
+    }
+
+    private let selection = Selection()
     private var lastStatus: MainAppStatus?
+    private var lastMoodState: MoodSettingsState?
+    private var lastVaultUnlocked = false
+    private var vaultPaneOpen = false
+    private var scannerPaneOpen = false
+    private var vaultScannerCandidatesRevision: UInt64 = 0
+    private var vaultScannerCandidatesSnapshot: [NSFWContentScanner.Candidate]?
+    private var settingsShareID: UUID?
+    private var openedVaultPreviewKey: String?
     /// Read only when the pane asks, as the in-process pane did: the scans are not free.
     private var hyperKeyInspection = HyperKeyInspection()
     private var calls: [UUID: Task<Void, Never>] = [:]
@@ -58,9 +76,12 @@ final class SettingsProcessController {
         link.onReceive = { [weak self] message, _ in self?.receive(message) }
         link.onClose = { [weak self] error in self?.didClose(error: error) }
         self.link = link
+        selection.tab = request.tab ?? .general
         self.mirror = mirror
         link.start()
         mirror.start()
+        observeMood()
+        observeVaultLock()
         show(request)
         observeStatus()
     }
@@ -85,8 +106,39 @@ final class SettingsProcessController {
     private func receive(_ message: SettingsWire.ToMainApp) {
         switch message {
         case .changed(let change): mirror?.apply(change)
+        case .selectPane(let tab):
+            guard !isClosing, selection.tab != tab else { return }
+            selection.tab = tab
+            send(makeStatus())
         case .recordingShortcut(let recording): core.hotKeys.isRecordingInSettings = recording
+        case .finishVaultShare(let id):
+            if settingsShareID == id { endSettingsShare() }
+        case .setVaultPaneVisible(let visible):
+            guard !isClosing else { return }
+            vaultPaneOpen = visible
+            if !visible {
+                endSettingsShare()
+                closeSettingsVaultPreview()
+            }
+            send(makeStatus())
+        case .setScannerPaneVisible(let visible):
+            guard !isClosing else { return }
+            scannerPaneOpen = visible
+            if !visible { clearScannerSnapshot() }
+            send(makeStatus())
         case .perform(let action): perform(action)
+        case .mood(let command):
+            guard !isClosing else { return }
+            let service = core.moodModes
+            switch command {
+            case .add(let mode): service.addMode(mode)
+            case .update(let mode): service.updateMode(mode)
+            case .delete(let id): service.deleteMode(id: id)
+            case .reset: service.resetDefaults()
+            case .activate(let id): Task { await service.activate(modeID: id) }
+            case .restore: Task { await service.restore() }
+            case .discardRestore: service.discardRestoreState()
+            }
         case .call(let id, let call): start(call, id: id)
         case .cancelCall(let id):
             calls.removeValue(forKey: id)?.cancel()
@@ -98,6 +150,8 @@ final class SettingsProcessController {
             activateSettings()
         case .closing:
             vaultImports.stop()
+            endSettingsShare()
+            closeSettingsVaultPreview()
             mirror?.flush()
             isClosing = true
             link?.send(.readyToClose)
@@ -121,8 +175,15 @@ final class SettingsProcessController {
         link = nil
         mirror = nil
         lastStatus = nil
+        lastMoodState = nil
+        lastVaultUnlocked = false
+        vaultPaneOpen = false
+        scannerPaneOpen = false
+        clearScannerSnapshot()
+        endSettingsShare()
+        closeSettingsVaultPreview()
         vaultImports.reset()
-        core.vaultScanner.clearResults()
+        if core.hasInitializedVaultScanner { core.vaultScanner.clearResults() }
         hyperKeyInspection = HyperKeyInspection()
         calls.values.forEach { $0.cancel() }
         calls = [:]
@@ -144,6 +205,9 @@ final class SettingsProcessController {
 
     private func perform(_ action: SettingsAction) {
         switch action {
+        case .previewTool(let example):
+            guard !isClosing else { return }
+            core.paletteCoordinator.showPalette(mode: .launcher, seeding: example.rawValue)
         case .resetLauncherRanking:
             core.launcherRanking.resetAll()
             send(makeStatus())
@@ -194,6 +258,8 @@ final class SettingsProcessController {
         case .deleteCustomQuickAction(let id):
             core.quickActionCoordinator.removeCustomQuickAction(id: id)
         case .setShortcut(let action, let binding):
+            if case .moodMode(let id) = action, binding != nil,
+                !core.moodModes.modes.contains(where: { $0.id == id }) { return }
             core.hotKeys.setBinding(binding, for: action)
         case .clearClipboardHistory:
             core.clipboardCoordinator.clearHistory()
@@ -222,6 +288,7 @@ final class SettingsProcessController {
         case .dismissVaultRecoveryCode:
             core.privateVault.dismissPendingRecoveryCode()
         case .lockVault:
+            openedVaultPreviewKey = nil
             vaultImports.reset()
             core.privateVault.lock()
         case .revealHiddenVault:
@@ -240,16 +307,21 @@ final class SettingsProcessController {
         case .dismissVaultImport:
             vaultImports.dismiss()
         case .openVaultItem(let id, let entryID):
+            if openedVaultPreviewKey == "\(id)|\(entryID ?? "")" {
+                openedVaultPreviewKey = nil
+            }
             core.privateVault.open(id: id, entryID: entryID)
         case .toggleVaultQuickLook(let id, let entryID):
             let key = "\(id)|\(entryID ?? "")"
             if core.privateVaultViewer.isShowing(key: key) {
+                if openedVaultPreviewKey == key { openedVaultPreviewKey = nil }
                 core.privateVaultViewer.close()
             } else {
-                core.privateVault.open(id: id, entryID: entryID)
+                openedVaultPreviewKey = key
+                core.privateVault.open(id: id, entryID: entryID, preview: true, owner: .settings)
             }
         case .closeVaultQuickLook:
-            core.privateVaultViewer.close()
+            closeSettingsVaultPreview()
         case .revealVaultItem:
             break
         case .restoreVaultItem(let id):
@@ -272,9 +344,9 @@ final class SettingsProcessController {
                 folder: URL(filePath: folderPath, directoryHint: .isDirectory),
                 engine: engine, sensitivity: sensitivity)
         case .cancelVaultScan:
-            core.vaultScanner.cancel()
+            if core.hasInitializedVaultScanner { core.vaultScanner.cancel() }
         case .clearVaultScanResults:
-            core.vaultScanner.clearResults()
+            if core.hasInitializedVaultScanner { core.vaultScanner.clearResults() }
         case .reloadCalendar:
             core.calendarCoordinator.applyEnabled()
         case .downloadDictationModel(let model):
@@ -315,10 +387,35 @@ final class SettingsProcessController {
             do {
                 try Task.checkCancellation()
                 switch call {
+                case .physicalFootprint:
+                    reply = .physicalFootprint(SystemHealthProbe.physicalFootprintBytes())
                 case .mcp(let call): reply = try await performMCP(call)
                 case .backup(let call): reply = try await performBackup(call, id: id)
                 case .extensions(let call): reply = try performExtensions(call)
-                case .vaultThumbnail(let itemID, let entryID, let maxPixel):
+                case .vaultBatch(let batch):
+                    guard vaultPaneOpen, vaultImports.progress?.isRunning != true,
+                        batch.ids.count <= VaultItemsPage.size, settingsShareID == nil,
+                        core.privateVault.status.isUnlocked, core.privateVault.status.itemsRevision == batch.revision
+                    else { throw CancellationError() }
+                    if batch.action == .share { settingsShareID = batch.id }
+                    let report = await core.privateVault.performBatch(batch)
+                    guard !Task.isCancelled, !isClosing, self.link === link, vaultPaneOpen,
+                        core.privateVault.status.isUnlocked,
+                        batch.action != .share || (settingsShareID == batch.id &&
+                            core.privateVault.status.itemsRevision == batch.revision)
+                    else {
+                        if settingsShareID == batch.id { endSettingsShare() }
+                        throw CancellationError()
+                    }
+                    if batch.action == .share, report.shareURLs.isEmpty, settingsShareID == batch.id {
+                        endSettingsShare()
+                    }
+                    reply = .vaultBatch(report)
+                case .vaultThumbnail(let revision, let itemID, let entryID, let maxPixel):
+                    guard vaultPaneOpen, !Task.isCancelled, core.privateVault.status.isUnlocked,
+                        revision == core.privateVault.status.itemsRevision,
+                        core.privateVault.status.items.contains(where: { $0.id == itemID })
+                    else { throw CancellationError() }
                     let image = await core.privateVault.generateThumbnail(
                         itemID: itemID, entryID: entryID, maxPixel: CGFloat(maxPixel))
                     let jpeg = image.flatMap { img -> Data? in
@@ -327,23 +424,79 @@ final class SettingsProcessController {
                         else { return nil }
                         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78])
                     }
-                    guard core.privateVault.status.isUnlocked else { throw CancellationError() }
-                    reply = .vaultThumbnail(jpeg)
-                case .scanCandidateThumbnail(let path, let isVideo, let timestampMS):
-                    guard core.privateVault.status.isUnlocked,
-                        let candidate = core.vaultScanner.status.candidates.first(where: { $0.path == path }),
-                        candidate.isCurrent, candidate.isVideo == isVideo, candidate.timestampMS == timestampMS
+                    guard vaultPaneOpen, !Task.isCancelled, core.privateVault.status.isUnlocked,
+                        revision == core.privateVault.status.itemsRevision,
+                        core.privateVault.status.items.contains(where: { $0.id == itemID })
                     else { throw CancellationError() }
-                    let image = await NSFWContentScanner.makeReviewThumbnail(
-                        path: path, isVideo: isVideo, timestampMS: timestampMS)
+                    reply = .vaultThumbnail(jpeg)
+                case .scanCandidateThumbnail(let revision, let path, let isVideo, let timestampMS):
+                    let requestGeneration = generation
+                    let vaultItemsRevision = core.privateVault.status.itemsRevision
+                    guard scannerPaneOpen, !isClosing, revision == vaultScannerCandidatesRevision,
+                        core.privateVault.status.isUnlocked, core.hasInitializedVaultScanner,
+                        let candidate = core.vaultScanner.status.candidates.first(where: { $0.path == path }),
+                        vaultScannerCandidatesSnapshot?.contains(candidate) == true,
+                        candidate.isVideo == isVideo, candidate.timestampMS == timestampMS,
+                        candidate.byteSize == candidate.identity.byteSize
+                    else { throw CancellationError() }
+                    let scanID = core.vaultScanner.status.scanID
+                    let expectedIdentity = candidate.identity
+                    let candidateURL = URL(filePath: path, directoryHint: .notDirectory)
+                    let image = await core.privateVault.reviewThumbnail(candidate)
+                    @MainActor
+                    func candidateStillValid() -> Bool {
+                        guard self.link === link, !isClosing, generation == requestGeneration,
+                            scannerPaneOpen, !Task.isCancelled,
+                            revision == vaultScannerCandidatesRevision,
+                            core.privateVault.status.isUnlocked,
+                            core.privateVault.status.itemsRevision == vaultItemsRevision,
+                            core.hasInitializedVaultScanner,
+                            core.vaultScanner.status.scanID == scanID,
+                            let current = core.vaultScanner.status.candidates.first(where: { $0.path == path }),
+                            current == candidate,
+                            current.identity == expectedIdentity,
+                            current.byteSize == candidate.byteSize,
+                            current.isVideo == isVideo,
+                            current.timestampMS == timestampMS,
+                            vaultScannerCandidatesSnapshot?.contains(candidate) == true
+                        else { return false }
+                        return true
+                    }
+                    guard candidateStillValid() else { throw CancellationError() }
+                    let diskMatches = await Task.detached(priority: .utility) {
+                        ContentFileIdentity.read(at: candidateURL) == expectedIdentity
+                    }.value
+                    guard diskMatches, candidateStillValid() else { throw CancellationError() }
                     let jpeg = image.flatMap { img -> Data? in
                         guard let tiff = img.tiffRepresentation,
                             let rep = NSBitmapImageRep(data: tiff)
                         else { return nil }
                         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72])
                     }
-                    guard core.privateVault.status.isUnlocked else { throw CancellationError() }
+                    guard candidateStillValid() else { throw CancellationError() }
                     reply = .vaultThumbnail(jpeg)
+                case .vaultItems(let revision, let filter, let offset):
+                    let status = core.privateVault.status
+                    guard vaultPaneOpen, status.isUnlocked, status.itemsRevision == revision
+                    else { throw CancellationError() }
+                    reply = .vaultItems(VaultItemsPage.project(status, filter: filter, offset: offset))
+                case .vaultScanCandidates(let revision, let offset, let limit):
+                    guard core.privateVault.status.isUnlocked,
+                        scannerPaneOpen,
+                        revision == vaultScannerCandidatesRevision,
+                        let snapshot = vaultScannerCandidatesSnapshot, core.hasInitializedVaultScanner,
+                        core.vaultScanner.status.candidates == snapshot
+                    else { throw CancellationError() }
+                    let (slice, nextOffset) = try Self.makeSlice(
+                        from: snapshot, offset: offset, limit: min(limit, VaultItemsPage.size))
+                    guard core.privateVault.status.isUnlocked,
+                        scannerPaneOpen,
+                        revision == vaultScannerCandidatesRevision
+                    else { throw CancellationError() }
+                    reply = .vaultScanCandidates(
+                        VaultScanCandidatesPage(
+                            revision: revision, totalCount: snapshot.count,
+                            nextOffset: nextOffset, candidates: slice))
                 #if DEBUG
                     case .extensionLog(let extensionID):
                         reply = .extensionLog(core.extensions.developerLog(for: extensionID))
@@ -358,8 +511,9 @@ final class SettingsProcessController {
             guard self.link === link, !isClosing else { return }
             mirror?.flush()
             switch call {
-            case .mcp, .extensions: send(makeStatus())
-            case .backup, .vaultThumbnail, .scanCandidateThumbnail: break
+            case .physicalFootprint: break
+            case .mcp, .extensions, .vaultBatch: send(makeStatus())
+            case .backup, .vaultThumbnail, .scanCandidateThumbnail, .vaultItems, .vaultScanCandidates: break
             #if DEBUG
                 case .extensionLog: break
             #endif
@@ -444,12 +598,101 @@ final class SettingsProcessController {
         send(makeStatus())
     }
 
+    private func endSettingsShare() {
+        if let id = settingsShareID { core.privateVault.finishShare(id) }
+        settingsShareID = nil
+    }
+
+    private func clearScannerSnapshot() {
+        guard vaultScannerCandidatesSnapshot != nil else { return }
+        vaultScannerCandidatesSnapshot = nil
+        vaultScannerCandidatesRevision &+= 1
+    }
+
+    private func closeSettingsVaultPreview() {
+        if let key = openedVaultPreviewKey, core.privateVault.ownsPreview(.settings),
+            core.privateVaultViewer.isShowing(key: key) {
+            core.privateVaultViewer.close()
+        }
+        openedVaultPreviewKey = nil
+    }
+
+    private static func makeSlice<T: Encodable>(
+        from items: [T], offset: Int, limit: Int
+    ) throws -> (slice: [T], nextOffset: Int) {
+        guard offset >= 0, offset < items.count, limit > 0 else {
+            return ([], min(max(offset, 0), items.count))
+        }
+        let encoder = JSONEncoder()
+        var result: [T] = []
+        var totalBytes = 0
+        var index = offset
+        let upper = min(items.count, offset + limit)
+        while index < upper {
+            let encodedSize = try encoder.encode(items[index]).count
+            if result.isEmpty && encodedSize > maxSinglePageBytes {
+                throw SettingsWire.Failure(
+                    errorDescription: String(localized: "A vault folder entry is too large to display in Settings."))
+            }
+            if !result.isEmpty && totalBytes + encodedSize > maxPageBytes {
+                break
+            }
+            result.append(items[index])
+            totalBytes += encodedSize
+            index += 1
+        }
+        return (result, index)
+    }
+
     // MARK: - Status
 
     /// Coalesced, so a download's progress costs a message a tick rather than one per byte.
+    /// Keep mode edits and launcher changes in sync without duplicating the engine in Settings.
+    private func observeMood() {
+        guard let link, !isClosing else { return }
+        let generation = generation
+        let state = withObservationTracking {
+            core.moodModes.settingsState
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == generation else { return }
+                self.observeMood()
+            }
+        }
+        guard state != lastMoodState else { return }
+        lastMoodState = state
+        link.send(.mood(state))
+    }
+
+    /// Lock transitions bypass the 100 ms status coalesce so Settings clears decrypted state at once.
+    private func observeVaultLock() {
+        guard !isClosing else { return }
+        let generation = generation
+        let unlocked = withObservationTracking {
+            core.privateVault.status.isUnlocked
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == generation else { return }
+                self.observeVaultLock()
+            }
+        }
+        let lockedNow = lastVaultUnlocked && !unlocked
+        lastVaultUnlocked = unlocked
+        if lockedNow {
+            endSettingsShare()
+            openedVaultPreviewKey = nil
+            vaultImports.reset()
+            clearScannerSnapshot()
+            send(makeStatus())
+        }
+    }
+
     private func observeStatus() {
         let generation = generation
-        if !core.privateVault.status.isUnlocked, vaultImports.progress != nil { vaultImports.reset() }
+        if !core.privateVault.status.isUnlocked {
+            if vaultImports.progress != nil { vaultImports.reset() }
+            clearScannerSnapshot()
+        }
         let status = withObservationTracking {
             makeStatus()
         } onChange: { [weak self] in
@@ -469,10 +712,30 @@ final class SettingsProcessController {
     }
 
     private func makeStatus() -> MainAppStatus {
-        let models = core.dictationModels
-        let progress = models.downloadProgress
-        let cloud = core.cloudSyncCoordinator
-        return MainAppStatus(
+        let tab = selection.tab
+        let rawVault = core.privateVault.status
+        var summaryVault = rawVault
+        summaryVault.items = []
+        let vaultCount = rawVault.isUnlocked && vaultPaneOpen ? rawVault.items.count : 0
+        var summaryScanner = NSFWContentScanner.Status()
+        var candidateCount = 0
+        if rawVault.isUnlocked && core.hasInitializedVaultScanner {
+            let rawScanner = core.vaultScanner.status
+            summaryScanner = rawScanner
+            summaryScanner.candidates = []
+            if scannerPaneOpen {
+                if vaultScannerCandidatesSnapshot != rawScanner.candidates {
+                    vaultScannerCandidatesSnapshot = rawScanner.candidates
+                    vaultScannerCandidatesRevision &+= 1
+                }
+                candidateCount = rawScanner.candidates.count
+            } else {
+                clearScannerSnapshot()
+            }
+        } else {
+            clearScannerSnapshot()
+        }
+        var status = MainAppStatus(
             hiddenCommands: core.appIndex.hiddenCommands,
             unlistedCommands: core.appIndex.unlistedCommands,
             launcherRankingIsEmpty: core.launcherRanking.isEmpty,
@@ -480,28 +743,44 @@ final class SettingsProcessController {
                 status: core.hyperKey.status, route: core.hotKeys.capture.hyperRoute,
                 takeover: hyperKeyInspection.takeover, diagnostics: hyperKeyInspection.diagnostics),
             modifierTapsNeedAccessibility: core.hotKeys.modifierTapMonitor.needsAccessibility,
-            snippetsNeedAccessibility: core.snippetListener.status == .needsAccessibility,
-            fileIndex: core.fileIndexer.status,
-            contentIndex: core.contentIndex.status,
-            embeddingModels: core.embeddingModels.status,
-            nsfwModels: core.nsfwModels.status,
-            vaultScanner: core.privateVault.status.isUnlocked ? core.vaultScanner.status : .init(),
-            privateVault: core.privateVault.status,
-            vaultImport: core.privateVault.status.isUnlocked ? vaultImports.progress : nil,
-            cloudSync: MainAppStatus.CloudSync(
+            snippetsNeedAccessibility: core.hasInitializedSnippetListener
+                && core.snippetListener.status == .needsAccessibility,
+            fileIndex: core.hasInitializedFileIndexer ? core.fileIndexer.status : .off,
+            contentIndex: core.hasInitializedContentIndex ? core.contentIndex.status : .init(),
+            embeddingModels: core.hasInitializedEmbeddingModels ? core.embeddingModels.status : .init(),
+            nsfwModels: core.hasInitializedNSFWModels ? core.nsfwModels.status : .init(),
+            vaultScanner: summaryScanner,
+            privateVault: summaryVault,
+            vaultImport: rawVault.isUnlocked ? vaultImports.progress : nil,
+            vaultItemsRevision: rawVault.itemsRevision,
+            vaultItemsCount: vaultCount,
+            vaultScannerCandidatesRevision: vaultScannerCandidatesRevision,
+            vaultScannerCandidateCount: candidateCount
+        )
+        switch tab {
+        case .iCloudSync:
+            let cloud = core.cloudSyncCoordinator
+            status.cloudSync = MainAppStatus.CloudSync(
                 status: cloud.status, stopReason: cloud.stopReason, counts: cloud.counts,
                 waiting: cloud.waiting, setup: cloud.setup,
-                thisMac: cloud.devices.name, otherDevices: cloud.otherDevices),
-            dictationModels: MainAppStatus.DictationModels(
+                thisMac: cloud.devices.name, otherDevices: cloud.otherDevices)
+        case .dictation:
+            let models = core.dictationModels
+            let progress = models.downloadProgress
+            status.dictationModels = MainAppStatus.DictationModels(
                 installed: models.installedModels, downloading: models.downloading,
                 received: progress?.received, total: progress?.total, removing: models.removing,
-                transcribing: models.transcribing),
-            mcpStatuses: Dictionary(
+                transcribing: models.transcribing)
+        case .ai:
+            status.mcpStatuses = Dictionary(
                 uniqueKeysWithValues: core.mcpSettings.servers.map {
                     ($0.id, core.mcpCoordinator.status(of: $0.id))
-                }),
-            mcpAuthentication: core.mcpOAuth.statuses,
-            extensions: core.installedExtensions.records
-        )
+                })
+            status.mcpAuthentication = core.mcpOAuth.statuses
+        case .extensions, .widgets:
+            status.extensions = core.installedExtensions.records
+        default: break
+        }
+        return status
     }
 }

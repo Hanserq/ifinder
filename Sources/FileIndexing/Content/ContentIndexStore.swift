@@ -467,7 +467,8 @@ public actor ContentIndexStore {
     public func purgePathPrefix(_ prefix: String) throws {
         guard !prefix.isEmpty else { return }
         let db = try requireDB()
-        let normalized = prefix == "/" ? "/" : prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+        var normalized = prefix
+        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
         let slashPrefix = normalized == "/" ? "/" : normalized + "/"
         // '/' is ASCII 0x2F and '0' is 0x30, enabling a UNIQUE-index range delete instead of a full scan.
         let upperBound = normalized == "/" ? "0" : normalized + "0"
@@ -828,14 +829,24 @@ public actor ContentIndexStore {
         guard let root = roots.first(where: { FileSearchScope.contains($0, path) }) else {
             return false
         }
+        let rootName = URL(filePath: root, directoryHint: .isDirectory).lastPathComponent
+        if FileIndexCrawler.isNoIndexDirectoryName(rootName) || FileIndexCrawler.hasNoIndexMarker(at: root) {
+            return false
+        }
         let relative = path.dropFirst(root == "/" ? 1 : root.count)
         let parts = relative.split(separator: "/")
         var running = root
-        for part in parts {
+        for (index, part) in parts.enumerated() {
             let name = String(part)
             if !policy.includesHiddenFiles && name.hasPrefix(".") { return false }
             running = running == "/" ? "/" + name : running + "/" + name
             let currentPath = running
+            let isAncestor = index < parts.count - 1
+            if isAncestor,
+                FileIndexCrawler.isNoIndexDirectoryName(name) || FileIndexCrawler.hasNoIndexMarker(at: currentPath)
+            {
+                return false
+            }
             let excluded = name.withCString { pointer in
                 policy.ignore.excludes(name: pointer, length: name.utf8.count, path: { currentPath })
             }
@@ -1099,8 +1110,7 @@ public actor ContentIndexStore {
             }
         } else if version == 1 {
             // Existing v1 databases store the three video timestamps. Upgrade transactionally
-            // while tolerating partially migrated columns, missing indexes/triggers, or missing FTS.
-            let hadFTS = tableExists(db, name: "chunks_fts")
+            // while tolerating partially migrated columns, missing indexes/triggers, or missing/desynced FTS.
             try exec(db, sql: "BEGIN IMMEDIATE;")
             do {
                 try exec(db, sql: schemaSQL)
@@ -1114,15 +1124,8 @@ public actor ContentIndexStore {
                 if !vectorCols.contains("excerpt") {
                     try exec(db, sql: "ALTER TABLE vectors ADD COLUMN excerpt TEXT;")
                 }
-                if !hadFTS {
-                    try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
-                } else {
-                    do {
-                        try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check');")
-                    } catch {
-                        try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
-                    }
-                }
+                // FTS5 integrity-check can return SQLITE_OK on an empty external-content table.
+                try exec(db, sql: "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');")
                 try exec(db, sql: "PRAGMA user_version = \(schemaVersion);")
                 try exec(db, sql: "COMMIT;")
             } catch {
@@ -1304,7 +1307,7 @@ public actor ContentIndexStore {
     }
 
     private static func bindText(_ stmt: OpaquePointer, index: Int32, value: String) {
-        _ = value.withCString { sqlite3_bind_text(stmt, index, $0, -1, transient) }
+        _ = value.withCString { sqlite3_bind_text(stmt, index, $0, Int32(value.utf8.count), transient) }
     }
 
     private static func bindOptionalText(_ stmt: OpaquePointer, index: Int32, value: String?) {

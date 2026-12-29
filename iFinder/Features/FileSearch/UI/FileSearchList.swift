@@ -5,6 +5,7 @@ struct FileSearchList: View {
 
     @Environment(\.metrics) private var metrics
     let title: String
+    let batch: FileBatchSelection<URL>
     let results: [FileSearchResult]
     let selectedID: FileSearchResult.ID?
     let scroll: ScrollIntent
@@ -40,9 +41,12 @@ struct FileSearchList: View {
                             .contentShape(Rectangle())
                             .onRowClick(
                                 select: { onSelect(result) }, activate: { onActivate(result) },
-                                drag: result.rowDrag(dropped: onDropped)
+                                drag: batch.enabled ? nil : result.rowDrag(dropped: onDropped)
                             )
                             .onRightClick { onActions(result) }
+                            .batchCheckbox(batch, id: result.url, name: result.name, grid: false) {
+                                onSelect(result)
+                            }
                     }
                 }
                 .padding(.horizontal, metrics.spacing.md)

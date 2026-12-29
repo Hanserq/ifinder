@@ -3,12 +3,13 @@ import Foundation
 enum LauncherWidget: RawRepresentable, Identifiable, Hashable, Sendable, Codable {
     case weather, flightTracker, agenda, worldClocks, notes, aiUsage, chatSessions, nowPlaying, network,
         memory, cpu
+    case native(NativeWidget)
     case extensionCommand(ExtensionCommandID)
 
     static let builtIns: [Self] = [
         .weather, .flightTracker, .agenda, .worldClocks, .notes, .aiUsage, .chatSessions,
         .nowPlaying, .network, .memory, .cpu
-    ]
+    ] + NativeWidget.allCases.map(Self.native)
 
     var id: Self { self }
 
@@ -37,6 +38,7 @@ enum LauncherWidget: RawRepresentable, Identifiable, Hashable, Sendable, Codable
         case .network: "network"
         case .memory: "memory"
         case .cpu: "cpu"
+        case .native(let card): "native." + card.rawValue
         case .extensionCommand(let id): id.entryID
         }
     }
@@ -61,6 +63,7 @@ enum LauncherWidget: RawRepresentable, Identifiable, Hashable, Sendable, Codable
         case .network: String(localized: "Network")
         case .memory: String(localized: "Memory Usage")
         case .cpu: String(localized: "CPU Usage")
+        case .native(let card): card.title
         case .extensionCommand(let id): id.path
         }
     }
@@ -76,6 +79,45 @@ struct WidgetLayout: Codable, Equatable, Sendable {
     static let limit = 4
     static let zoneLimit = 12
     private(set) var slots: [Slot] = []
+    // Optional fields keep previous Codable layouts readable and the single-page JSON unchanged.
+    private(set) var otherPages: [[Slot]]?
+    private var selectedPage: Int?
+    static let pageLimit = 8
+    var pageCount: Int { 1 + (otherPages?.count ?? 0) }
+    var pageIndex: Int { selectedPage ?? 0 }
+    var pages: [[Slot]] {
+        var result = otherPages ?? []
+        result.insert(slots, at: min(max(pageIndex, 0), result.count))
+        return result
+    }
+
+    mutating func selectPage(_ index: Int) {
+        guard index >= 0, index < pageCount, index != pageIndex else { return }
+        var all = pages
+        slots = all.remove(at: index)
+        otherPages = all
+        selectedPage = index == 0 ? nil : index
+    }
+
+    mutating func addPage(startingWith kind: LauncherWidget) {
+        guard !slots.isEmpty, pageCount < Self.pageLimit else { return }
+        let previous = pages
+        otherPages = previous
+        selectedPage = previous.count
+        slots = [Slot(kind: kind, span: 12)]
+        hidden = false
+    }
+
+    mutating func removePage() {
+        guard pageCount > 1 else { return }
+        var all = pages
+        all.remove(at: pageIndex)
+        let index = min(pageIndex, all.count - 1)
+        slots = all.remove(at: index)
+        otherPages = all.isEmpty ? nil : all
+        selectedPage = index == 0 ? nil : index
+    }
+
     var hidden = false
     var hideTitles = false
     var zones = ["Europe/London", "Asia/Tokyo", "America/New_York"]
@@ -83,20 +125,40 @@ struct WidgetLayout: Codable, Equatable, Sendable {
     var visible: [Slot] { hidden ? [] : slots }
 
     func availableWidgets(_ available: (ExtensionCommandID) -> Bool) -> Self {
-        var layout = self
-        for slot in slots {
-            guard case .extensionCommand(let id) = slot.kind, !available(id) else { continue }
-            layout.remove(slot.kind)
+        func keep(_ slot: Slot) -> Bool {
+            if case .extensionCommand(let id) = slot.kind { return available(id) }
+            return true
         }
+        var layout = self
+        var remaining = pages.map { page -> [Slot] in
+            var kept = page.filter(keep)
+            if kept.count != page.count {
+                for i in kept.indices { kept[i].span = 12 / kept.count }
+            }
+            return kept
+        }.filter { !$0.isEmpty }
+        guard !remaining.isEmpty else {
+            layout.slots = []
+            layout.otherPages = nil
+            layout.selectedPage = nil
+            layout.hidden = false
+            return layout
+        }
+        let index = min(max(pageIndex, 0), remaining.count - 1)
+        layout.slots = remaining.remove(at: index)
+        layout.otherPages = remaining.isEmpty ? nil : remaining
+        layout.selectedPage = index == 0 ? nil : index
         return layout
     }
 
     static func valid(_ layout: Self) -> Bool {
-        let slots = layout.slots
-        return slots.count <= limit && Set(slots.map(\.kind)).count == slots.count
+        guard layout.pageCount <= pageLimit, (0..<layout.pageCount).contains(layout.pageIndex),
+            layout.otherPages?.isEmpty != true else { return false }
+        return layout.pages.allSatisfy { slots in
+            (layout.pageCount == 1 || !slots.isEmpty) && slots.count <= limit && Set(slots.map(\.kind)).count == slots.count
             && slots.allSatisfy { [3, 4, 6, 8, 9, 12].contains($0.span) }
             && (slots.isEmpty || slots.reduce(0) { $0 + $1.span } == 12)
-            && (1...zoneLimit).contains(layout.zones.count)
+        } && (1...zoneLimit).contains(layout.zones.count)
             && Set(layout.zones).count == layout.zones.count
             && layout.zones.allSatisfy { TimeZone(identifier: $0) != nil }
     }
@@ -122,6 +184,7 @@ struct WidgetLayout: Codable, Equatable, Sendable {
         guard let i = index(of: kind) else { return }
         slots.remove(at: i)
         equalize()
+        if slots.isEmpty { removePage() }
         if slots.isEmpty { hidden = false }
     }
 
@@ -176,11 +239,28 @@ extension WidgetLayout: SettingsFileValue {
             let zones = json["zones"].flatMap([String].init(settingsJSON:))
         else { return nil }
         self.init()
-        for item in items {
-            guard let key = item["id"]?.string, let kind = LauncherWidget(rawValue: key),
-                let width = item["span"]?.int
-            else { return nil }
-            slots.append(Slot(kind: kind, span: width))
+        func decode(_ list: [SettingsFileJSON]) -> [Slot]? {
+            guard list.count <= Self.limit else { return nil }
+            var result: [Slot] = []
+            for item in list {
+                guard let key = item["id"]?.string, let kind = LauncherWidget(rawValue: key),
+                    let width = item["span"]?.int else { return nil }
+                result.append(Slot(kind: kind, span: width))
+            }
+            return result
+        }
+        guard let first = decode(items) else { return nil }
+        slots = first
+        if let member = json["otherPages"] {
+            guard let pages = member.items, pages.count < Self.pageLimit,
+                let index = json["selectedPage"]?.int else { return nil }
+            var others: [[Slot]] = []
+            for page in pages {
+                guard let cards = page.items, let group = decode(cards) else { return nil }
+                others.append(group)
+            }
+            otherPages = others
+            selectedPage = index == 0 ? nil : index
         }
         self.hidden = hidden
         self.hideTitles = hideTitles
@@ -189,11 +269,19 @@ extension WidgetLayout: SettingsFileValue {
     }
 
     var settingsJSON: SettingsFileJSON {
-        .object([
-            "cards": .array(
-                slots.map { .object(["id": .string($0.kind.rawValue), "span": $0.span.settingsJSON]) }),
-            "hidden": hidden.settingsJSON, "hideTitles": hideTitles.settingsJSON,
-            "zones": zones.settingsJSON
-        ])
+        func encode(_ slots: [Slot]) -> SettingsFileJSON {
+            .array(slots.map { .object(["id": .string($0.kind.rawValue), "span": $0.span.settingsJSON]) })
+        }
+        var entries: [SettingsFileJSON.Member] = [
+            .init(key: "cards", value: encode(slots)),
+            .init(key: "hidden", value: hidden.settingsJSON),
+            .init(key: "hideTitles", value: hideTitles.settingsJSON),
+            .init(key: "zones", value: zones.settingsJSON)
+        ]
+        if let otherPages {
+            entries.append(.init(key: "otherPages", value: .array(otherPages.map(encode))))
+            entries.append(.init(key: "selectedPage", value: pageIndex.settingsJSON))
+        }
+        return .object(entries)
     }
 }

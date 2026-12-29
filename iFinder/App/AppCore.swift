@@ -6,34 +6,81 @@ import AppKit
 final class AppCore {
     static let shared = AppCore()
 
-    let launcherRanking: LauncherRankingStore
-    let appIndex: AppIndex
-    let customCommands = CustomCommandStore()
-    let quicklinks = QuicklinkStore()
-    let windowLayouts = WindowLayoutStore()
-    let customWindowSizes = CustomWindowSizeStore()
-    let rooms = RoomStore()
-    let roomMinimums = RoomMinimumSizeStore()
-    let roomParking = RoomParkingLedger(
-        fileURL: AppPaths.applicationSupport().appendingPathComponent("room-parking.json"))
-    let roomSession = RoomSession()
-    let clipboardStore = ClipboardStore(opensDatabase: ProcessRole.current == .main)
+    /// The child keeps its own pane lifecycle. Only stores a pane actually read join its mirror.
+    @ObservationIgnored private(set) var settingsSession: SettingsCore?
+    @ObservationIgnored private(set) lazy var launcherRanking = LauncherRankingStore()
+    @ObservationIgnored private(set) lazy var appIndex: AppIndex = {
+        let index = AppIndex(ranking: launcherRanking, aliases: aliases)
+        if let settingsSession {
+            index.start(settings: settings)
+            settingsSession.attach(index)
+        }
+        return index
+    }()
+    @ObservationIgnored private(set) lazy var customCommands = observingDefaults(CustomCommandStore()) { $0.reload() }
+    @ObservationIgnored private(set) lazy var quicklinks: QuicklinkStore = {
+        let store = QuicklinkStore()
+        if settingsSession != nil { store.load() }
+        return store
+    }()
+    @ObservationIgnored private(set) lazy var windowLayouts = observingDefaults(WindowLayoutStore()) { $0.reload() }
+    @ObservationIgnored private(set) lazy var customWindowSizes = observingDefaults(CustomWindowSizeStore()) { $0.reload() }
+    @ObservationIgnored private(set) lazy var rooms = observingDefaults(RoomStore()) { $0.reload() }
+    @ObservationIgnored private(set) lazy var roomMinimums = RoomMinimumSizeStore()
+    @ObservationIgnored private(set) lazy var roomParking = RoomParkingLedger(
+        fileURL: ProcessRole.current == .settings
+            ? URL(filePath: "/dev/null/room-parking.json", directoryHint: .notDirectory)
+            : AppPaths.applicationSupport().appendingPathComponent("room-parking.json"))
+    @ObservationIgnored private(set) lazy var roomSession = RoomSession()
+    @ObservationIgnored private(set) var hasInitializedClipboardStore = false
+    @ObservationIgnored private(set) lazy var clipboardStore: ClipboardStore = {
+        hasInitializedClipboardStore = true
+        return ClipboardStore(
+            directory: ProcessRole.current == .settings
+                ? URL(filePath: "/dev/null/clipboard", directoryHint: .notDirectory)
+                : nil,
+            opensDatabase: false)
+    }()
     @ObservationIgnored private var clipboardTextIndexer: ClipboardTextIndexer?
-    let clipboardManager: ClipboardManager
-    let snippetsStore: SnippetsStore
-    let snippetListener = SnippetKeywordListener(
-        syntheticEventTag: Paster.ifinderEventTag)
-    let textInjector: TextInjector
+    @ObservationIgnored private(set) lazy var clipboardManager = ClipboardManager(
+        store: clipboardStore, settings: settings)
+    @ObservationIgnored private(set) lazy var snippetsStore = SnippetsStore(
+        repository: Self.snippetsRepository(for: settings))
+    @ObservationIgnored private(set) var hasInitializedSnippetListener = false
+    @ObservationIgnored private(set) lazy var snippetListener: SnippetKeywordListener = {
+        hasInitializedSnippetListener = true
+        let listener = SnippetKeywordListener(syntheticEventTag: Paster.ifinderEventTag)
+        if ProcessRole.current == .main {
+            listener.healthTicker = healthTicker
+        }
+        return listener
+    }()
+    @ObservationIgnored private var hasInitializedTextInjector = false
+    @ObservationIgnored private(set) lazy var textInjector: TextInjector = {
+        hasInitializedTextInjector = true
+        return TextInjector(clipboardManager: clipboardManager, settings: settings)
+    }()
     let hotKeys = HotKeyManager()
-    let dictationAudioDucker = DictationAudioDucker()
+    @ObservationIgnored private var hasInitializedDictationAudioDucker = false
+    @ObservationIgnored private(set) lazy var dictationAudioDucker: DictationAudioDucker = {
+        hasInitializedDictationAudioDucker = true
+        return DictationAudioDucker(
+            fileURL: ProcessRole.current == .settings
+                ? URL(filePath: "/dev/null/dictation-volume.json", directoryHint: .notDirectory)
+                : AppPaths.applicationSupport().appending(path: "dictation-volume.json"))
+    }()
     @ObservationIgnored private(set) lazy var dictationModels =
         DictationModelStore(idleRelease: settings.dictationIdleRelease)
     @ObservationIgnored private(set) lazy var hyperKey = HyperKeyManager(
         settings: settings, hotKeys: hotKeys)
-    let windowMover = WindowMover()
-    let spaceSwitcher = SpaceSwitcher()
-    let inputSourceSwitcher = InputSourceSwitcher()
-    let settings: AppSettings
+    @ObservationIgnored private(set) lazy var windowMover = WindowMover()
+    @ObservationIgnored private(set) lazy var spaceSwitcher = SpaceSwitcher()
+    @ObservationIgnored private var hasInitializedInputSourceSwitcher = false
+    @ObservationIgnored private(set) lazy var inputSourceSwitcher: InputSourceSwitcher = {
+        hasInitializedInputSourceSwitcher = true
+        return InputSourceSwitcher()
+    }()
+    let settings = AppSettings()
     /// Mirrors settings into settings.json; nil while the Backup pane's switch is off.
     @ObservationIgnored private var settingsFile: SettingsFileRepository?
     @ObservationIgnored private(set) lazy var settingsBindings = makeSettingsBindings()
@@ -41,35 +88,109 @@ final class AppCore {
     /// The last verdict `trackChatRoute` acted on; nil until it has read one.
     @ObservationIgnored private var chatsRunTheirOwnTools: Bool?
     @ObservationIgnored private let iconStyle = IconStyleMonitor()
-    let favorites = FavoritesStore()
+    @ObservationIgnored private(set) lazy var favorites = observingDefaults(FavoritesStore()) { $0.reload() }
     let visibility = VisibilityStore()
     let aliases = AliasStore()
-    let fallbacks = FallbackStore()
-    let calcHistory = CalculatorHistoryStore()
-    let currencyRates = CurrencyRateStore()
-    let regionNumberFormat = RegionNumberFormatMonitor()
-    let calendarStore: CalendarStore
-    let meetingClock = MeetingClock()
-    let emojiIndex = EmojiIndex()
-    let frequentEmoji = FrequentEmojiStore()
-    let pinnedEmoji = PinnedEmojiStore()
-    let runningApps = RunningAppsMonitor()
-    let palette = PaletteState()
+    @ObservationIgnored private(set) lazy var fallbacks = observingDefaults(FallbackStore()) { $0.reload() }
+    @ObservationIgnored private(set) lazy var calcHistory = CalculatorHistoryStore()
+    @ObservationIgnored private(set) lazy var currencyRates = CurrencyRateStore()
+    @ObservationIgnored private(set) lazy var regionNumberFormat = RegionNumberFormatMonitor()
+    @ObservationIgnored private(set) lazy var calendarStore = observingDefaults(
+        CalendarStore(settings: settings, readsEvents: ProcessRole.current == .main)
+    ) { $0.reloadHiddenCalendars() }
+    @ObservationIgnored private(set) lazy var meetingClock = MeetingClock()
+    @ObservationIgnored private var hasInitializedEmojiIndex = false
+    @ObservationIgnored private(set) lazy var emojiIndex: EmojiIndex = {
+        hasInitializedEmojiIndex = true
+        return EmojiIndex()
+    }()
+    @ObservationIgnored private(set) lazy var frequentEmoji = FrequentEmojiStore()
+    @ObservationIgnored private(set) lazy var pinnedEmoji = PinnedEmojiStore()
+    @ObservationIgnored private(set) lazy var runningApps = RunningAppsMonitor()
+    @ObservationIgnored private(set) lazy var palette = PaletteState()
     @ObservationIgnored private(set) lazy var widgets = WidgetCoordinator(core: self)
-    let fileIndexer = FileIndexer()
-    let contentIndex = ContentIndexService()
-    let embeddingModels = EmbeddingModelManager()
-    let nsfwModels = NSFWModelManager()
-    let fileSearchHistory = FileSearchHistoryStore()
-    let privateVault = PrivateVaultService()
+    private(set) var hasInitializedFileIndexer = false
+    @ObservationIgnored private(set) lazy var fileIndexer: FileIndexer = {
+        hasInitializedFileIndexer = true
+        return FileIndexer()
+    }()
+    private(set) var hasInitializedContentIndex = false
+    @ObservationIgnored private(set) lazy var contentIndex: ContentIndexService = {
+        hasInitializedContentIndex = true
+        return ContentIndexService()
+    }()
+    private(set) var hasInitializedEmbeddingModels = false
+    @ObservationIgnored private(set) lazy var embeddingModels: EmbeddingModelManager = {
+        hasInitializedEmbeddingModels = true
+        let manager = EmbeddingModelManager()
+        if ProcessRole.current == .main {
+            manager.onModelsChanged = { [weak self] in
+                self?.fileSearchCoordinator.applyContentSettings()
+            }
+        }
+        return manager
+    }()
+    private(set) var hasInitializedNSFWModels = false
+    @ObservationIgnored private(set) lazy var nsfwModels: NSFWModelManager = {
+        hasInitializedNSFWModels = true
+        return NSFWModelManager()
+    }()
+    @ObservationIgnored private(set) lazy var fileSearchHistory = FileSearchHistoryStore()
+    @ObservationIgnored private(set) lazy var privateVault = PrivateVaultService(isProxy: ProcessRole.current == .settings)
     @ObservationIgnored private var vaultIdleTask: Task<Void, Never>?
-    private func watchVaultIdleTime() {
-        vaultIdleTask?.cancel()
+    /// Posted on warning/critical memory pressure so UI-owned caches (e.g. PrivateVaultThumbnailCache) can purge.
+    nonisolated static let memoryPressureNotification = Notification.Name("ifinder.memoryPressure")
+
+    @ObservationIgnored private var memoryPressure: DispatchSourceMemoryPressure?
+    private func observeMemoryPressure() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                IconCache.invalidateStyled()
+                ImageThumbnail.purgeAll()
+                FilePreviewThumbnail.purgeAll()
+                VideoFrameThumbnailCache.purge()
+                PrivateVaultLauncherThumbnailCache.purge()
+                NotificationCenter.default.post(name: Self.memoryPressureNotification, object: nil)
+                guard let self, ProcessRole.current == .main else { return }
+                if self.hasInitializedWindowController {
+                    self.windowController.releaseHiddenPanel()
+                }
+                if self.hasInitializedEmojiIndex, self.palette.mode != .emoji {
+                    self.emojiIndex.stop()
+                }
+                if self.hasInitializedContentIndex {
+                    let scanning = self.hasInitializedVaultScanner && self.vaultScanner.status.isScanning
+                    if !self.contentIndex.status.isRunning && !scanning {
+                        Task { await self.contentIndex.gemmaEngine.unload() }
+                    }
+                }
+            }
+        }
+        memoryPressure = source
+        source.resume()
+    }
+
+    // A standalone viewer can outlive its launcher unlock. Keep its timeout until it closes.
+    func updateVaultIdleWatch() {
+        guard privateVault.status.isUnlocked
+            || (hasInitializedPrivateVaultViewer && privateVaultViewer.isOpen)
+        else {
+            vaultIdleTask?.cancel()
+            vaultIdleTask = nil
+            return
+        }
+        guard vaultIdleTask == nil else { return }
         vaultIdleTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 guard let self else { return }
-                guard self.privateVault.status.isUnlocked || self.privateVaultViewer.isOpen else { continue }
+                guard self.privateVault.status.isUnlocked
+                    || (self.hasInitializedPrivateVaultViewer && self.privateVaultViewer.isOpen)
+                else {
+                    self.vaultIdleTask = nil
+                    return
+                }
                 let events: [CGEventType] = [.keyDown, .mouseMoved, .leftMouseDown, .rightMouseDown,
                     .scrollWheel, .leftMouseDragged, .flagsChanged]
                 if events.allSatisfy({
@@ -81,15 +202,38 @@ final class AppCore {
         }
     }
 
-    let privateVaultViewer = PrivateVaultViewerController()
-    @ObservationIgnored private(set) lazy var vaultScanner = NSFWContentScanner(
-        gemmaEngine: contentIndex.gemmaEngine,
-        nsfwModels: nsfwModels,
-        embeddingModelPathProvider: { [unowned settings = self.settings] in
-            settings.fileContentModelPath
-        })
-    let webSuggest = WebSuggestService()
-    let launcherUtilities = LauncherUtilitiesService()
+    @ObservationIgnored private(set) var hasInitializedPrivateVaultViewer = false
+    @ObservationIgnored private(set) lazy var privateVaultViewer: PrivateVaultViewerController = {
+        hasInitializedPrivateVaultViewer = true
+        let viewer = PrivateVaultViewerController()
+        if hasInitializedWindowController {
+            windowController.attachPrivateVaultViewer(viewer)
+        }
+        return viewer
+    }()
+    private(set) var hasInitializedVaultScanner = false
+    @ObservationIgnored private(set) lazy var vaultScanner: NSFWContentScanner = {
+        hasInitializedVaultScanner = true
+        return NSFWContentScanner(
+            gemmaEngine: contentIndex.gemmaEngine,
+            nsfwModels: nsfwModels,
+            embeddingModelPathProvider: { [unowned settings = self.settings] in
+                settings.fileContentModelPath
+            })
+    }()
+    @ObservationIgnored private(set) lazy var webSuggest = WebSuggestService()
+    @ObservationIgnored private(set) lazy var launcherUtilities = LauncherUtilitiesService()
+    @ObservationIgnored private(set) lazy var timer = TimerService()
+    @ObservationIgnored private(set) lazy var timerNotch = TimerNotchController(service: timer)
+    @ObservationIgnored private(set) lazy var moodModes = MoodModeService()
+    @ObservationIgnored private(set) lazy var bluetoothHUD = BluetoothCycleHUDController(
+        settings: settings, placement: .top)
+    @ObservationIgnored private(set) lazy var bluetoothSwitcher = BluetoothAudioSwitcher(
+        onPresentHUD: { [weak self] state in self?.bluetoothHUD.show(state) })
+    @ObservationIgnored private(set) lazy var screenOCR = ScreenOCRService(
+        showMessage: { [weak self] in self?.showMessage($0, tone: $1) })
+    @ObservationIgnored private(set) lazy var screenOCROverlay = ScreenOCROverlayController(
+        service: screenOCR)
     @ObservationIgnored private(set) lazy var videoScenes = VideoSceneCatalog(files: fileIndexer.index)
     @ObservationIgnored private(set) lazy var fileSearch = FileSearchSession(
         index: fileIndexer.index,
@@ -103,26 +247,45 @@ final class AppCore {
         projectDirs: { [unowned settings = self.settings] in
             settings.fileSearchProjectDirs
         })
-    let dictionary = DictionarySession()
-    let menuSearch = MenuSearchSession()
-    let windowSwitch = WindowSwitchSession()
-    let activationPolicy = ActivationPolicy()
-    let uninstall = UninstallSession()
-    let notesStore: NotesStore
-    let chatHistory: ChatHistoryStore
-    let aiChats: AIChatSurfacesState
-    let aiSettings = AISettingsStore(
-        environmentStore: .keychain,
-        isAppleIntelligenceAvailable: { AppleIntelligenceProvider.status().isAvailable })
-    let mcpSettings = MCPSettingsStore()
+    @ObservationIgnored private(set) lazy var dictionary = DictionarySession()
+    @ObservationIgnored private(set) lazy var menuSearch = MenuSearchSession()
+    @ObservationIgnored private(set) lazy var windowSwitch = WindowSwitchSession()
+    @ObservationIgnored private(set) lazy var activationPolicy = ActivationPolicy()
+    @ObservationIgnored private(set) lazy var uninstall = UninstallSession()
+    private nonisolated static let noteSelectionKey = "notesActiveFileName"
+    @ObservationIgnored private(set) lazy var notesStore = NotesStore(
+        repository: Self.notesRepository(for: settings),
+        loadSelection: {
+            UserDefaults.standard.string(forKey: Self.noteSelectionKey).map(NoteID.init(rawValue:))
+        },
+        saveSelection: { UserDefaults.standard.set($0?.rawValue, forKey: Self.noteSelectionKey) })
+    @ObservationIgnored private(set) lazy var chatHistory = ChatHistoryStore(
+        directory: ProcessRole.current == .settings
+            ? URL(filePath: "/dev/null/ai-chats", directoryHint: .notDirectory)
+            : AppPaths.applicationSupport())
+    @ObservationIgnored private var hasInitializedAIChats = false
+    @ObservationIgnored private(set) lazy var aiChats: AIChatSurfacesState = {
+        hasInitializedAIChats = true
+        return AIChatSurfacesState(history: chatHistory)
+    }()
+    @ObservationIgnored private(set) lazy var aiSettings = observingDefaults(
+        AISettingsStore(
+            environmentStore: .keychain,
+            isAppleIntelligenceAvailable: { AppleIntelligenceProvider.status().isAvailable })
+    ) { $0.reload() }
+    @ObservationIgnored private(set) lazy var mcpSettings = observingDefaults(MCPSettingsStore()) { $0.reload() }
     @ObservationIgnored private(set) lazy var mcpOAuth = MCPOAuthManager()
     @ObservationIgnored private(set) lazy var mcp = MCPServerManager(oauth: mcpOAuth)
-    let quickActionSettings = QuickActionSettingsStore()
-    let customQuickActions = CustomQuickActionStore()
-    let chatPresets: ChatPresetStore
-    let chatGPTSubscription = ChatGPTSubscriptionManager()
-    let installedAI = InstalledAIManager()
-    let planUsage = PlanUsageMonitor()
+    @ObservationIgnored private(set) lazy var quickActionSettings = observingDefaults(QuickActionSettingsStore()) { $0.reload() }
+    @ObservationIgnored private(set) lazy var customQuickActions: CustomQuickActionStore = {
+        let store = CustomQuickActionStore()
+        if settingsSession != nil { store.load() }
+        return store
+    }()
+    @ObservationIgnored private(set) lazy var chatPresets = ChatPresetStore { [settings] in settings.aiEnabled }
+    @ObservationIgnored private(set) lazy var chatGPTSubscription = ChatGPTSubscriptionManager()
+    @ObservationIgnored private(set) lazy var installedAI = InstalledAIManager()
+    @ObservationIgnored private(set) lazy var planUsage = PlanUsageMonitor()
     @ObservationIgnored private var appliedLaunchRevisions: [InstalledAIKind: Int] = [:]
 
     /// Settings' own process only: its line to the main app, which panes read and ask through.
@@ -324,8 +487,7 @@ final class AppCore {
         paletteCoordinator: paletteCoordinator, core: self)
     @ObservationIgnored private(set) lazy var deepLinkCoordinator = DeepLinkCoordinator(
         scheme: AppURLScheme.current, settings: settings, hotKeys: hotKeys,
-        paletteCoordinator: paletteCoordinator, settingsCoordinator: settingsCoordinator,
-        core: self)
+        settingsCoordinator: settingsCoordinator, core: self)
 
     /// Main app only: Settings reads the records through `MainAppStatus`.
     @ObservationIgnored private(set) lazy var installedExtensions = InstalledExtensionStore()
@@ -411,12 +573,26 @@ final class AppCore {
         return power
     }()
     /// Both processes: Settings lists the commands, and only the main app runs them.
-    @ObservationIgnored private(set) lazy var extensionCoordinator = ExtensionCoordinator(
-        settings: settings, appIndex: appIndex, palette: palette,
-        paletteCoordinator: paletteCoordinator, files: extensionFiles, quickLook: windowController.quickLook,
-        core: self)
+    @ObservationIgnored private(set) var hasInitializedExtensionCoordinator = false
+    @ObservationIgnored private(set) lazy var extensionCoordinator: ExtensionCoordinator = {
+        hasInitializedExtensionCoordinator = true
+        let coordinator = ExtensionCoordinator(
+            settings: settings, appIndex: appIndex, palette: palette,
+            paletteCoordinator: paletteCoordinator, files: extensionFiles,
+            quickLook: windowController.quickLook, core: self)
+        if ProcessRole.current == .main {
+            track(
+                coordinator, { _ = $0.bundles },
+                reproject: { $0.extensionCoordinator.applyBackground() })
+        }
+        return coordinator
+    }()
 
-    @ObservationIgnored private lazy var windowController = PaletteWindowController(core: self)
+    @ObservationIgnored private var hasInitializedWindowController = false
+    @ObservationIgnored private lazy var windowController: PaletteWindowController = {
+        hasInitializedWindowController = true
+        return PaletteWindowController(core: self)
+    }()
     /// Every pill shares this panel, so a later one replaces the earlier rather than stacking.
     @ObservationIgnored private lazy var pillPresenter = HUDPresenter(
         anchor: .edgeInset(Theme.Size.hudEdgeOffset), dwell: Theme.Duration.messageHUD,
@@ -433,35 +609,16 @@ final class AppCore {
             guard let self else { return }
             isShowingDialog = isPresenting
         })
-    private let healthTicker = HealthTicker()
+    @ObservationIgnored private lazy var healthTicker = HealthTicker()
     /// Resolved once by AppKit, so it is what this process shows until it relaunches.
     private let launchLocalization = Bundle.main.preferredLocalizations.first
     private var relaunchRequested = false
 
-    private init() {
-        let launcherRanking = LauncherRankingStore()
-        let settings = AppSettings()
-        let chatHistory = ChatHistoryStore(directory: AppPaths.applicationSupport())
-        self.launcherRanking = launcherRanking
-        self.settings = settings
-        calendarStore = CalendarStore(settings: settings, readsEvents: ProcessRole.current == .main)
-        chatPresets = ChatPresetStore { settings.aiEnabled }
-        self.chatHistory = chatHistory
-        aiChats = AIChatSurfacesState(history: chatHistory)
-        appIndex = AppIndex(ranking: launcherRanking, aliases: aliases)
-        let clipboardManager = ClipboardManager(store: clipboardStore, settings: settings)
-        self.clipboardManager = clipboardManager
-        snippetsStore = SnippetsStore(repository: Self.snippetsRepository(for: settings))
-        textInjector = TextInjector(
-            clipboardManager: clipboardManager,
-            settings: settings)
-        let noteSelectionKey = "notesActiveFileName"
-        notesStore = NotesStore(
-            repository: Self.notesRepository(for: settings),
-            loadSelection: {
-                UserDefaults.standard.string(forKey: noteSelectionKey).map(NoteID.init(rawValue:))
-            },
-            saveSelection: { UserDefaults.standard.set($0?.rawValue, forKey: noteSelectionKey) })
+    private init() {}
+
+    private func observingDefaults<Store>(_ store: Store, reload: @escaping (Store) -> Void) -> Store {
+        settingsSession?.onDefaultsChange { reload(store) }
+        return store
     }
 
     func start(launchedByUser: Bool) {
@@ -493,16 +650,20 @@ final class AppCore {
                 guard let self else { return }
                 self.privateVaultViewer.show(
                     key: key, title: title, fileName: fileName, payload: payload, activation: self.activationPolicy)
+                self.updateVaultIdleWatch()
             }
-            watchVaultIdleTime()
+            privateVault.onDismissPreview = { [weak self] in
+                guard let self, self.hasInitializedPrivateVaultViewer else { return }
+                self.privateVaultViewer.close()
+            }
+            track(privateVault, { _ = $0.status.isUnlocked }, reproject: { $0.updateVaultIdleWatch() })
+            updateVaultIdleWatch()
             privateVault.onLocked = { [weak self] in
-                self?.palette.resetVaultNavigation()
-                if self?.palette.mode == .privateVault { self?.palette.returnToLauncher(clearQuery: true) }
-                self?.privateVaultViewer.close()
-                self?.vaultScanner.clearResults()
-            }
-            embeddingModels.onModelsChanged = { [weak self] in
-                self?.fileSearchCoordinator.applyContentSettings()
+                guard let self else { return }
+                self.palette.resetVaultNavigation()
+                if self.palette.mode == .privateVault { self.palette.returnToLauncher(clearQuery: true) }
+                if self.hasInitializedPrivateVaultViewer { self.privateVaultViewer.close() }
+                if self.hasInitializedVaultScanner { self.vaultScanner.clearResults() }
             }
             fileSearchCoordinator.applyPolicy()
             fileSearchCoordinator.applyEnabled()
@@ -538,13 +699,19 @@ final class AppCore {
             }
             quicklinkCoordinator.applyQuicklinksPresence()
             appleShortcutCoordinator.applyPresence()
+            var lastLibraryRefresh = ContinuousClock.now
             paletteCoordinator.onLauncherShown = { [weak self] in
-                self?.appleShortcutCoordinator.refresh()
-                self?.extensionCoordinator.refresh()
+                guard let self, ContinuousClock.now - lastLibraryRefresh >= .seconds(2) else { return }
+                lastLibraryRefresh = .now
+                self.appleShortcutCoordinator.refresh()
+                if self.settings.extensionsEnabled || self.hasInitializedExtensionCoordinator {
+                    self.extensionCoordinator.refresh()
+                }
             }
             paletteCoordinator.onScreenOpening = { [weak self] mode in
                 switch mode {
                 case .launcher, .calculatorHistory: self?.currencyRates.prepareCache()
+                case .emoji: self?.emojiIndex.start(languages: SystemLanguages.preferred)
                 case .menuSearch: self?.menuSearchCoordinator.load()
                 case .switchWindows: self?.windowSwitchCoordinator.load()
                 case .rooms, .roomWindows: self?.roomCoordinator.load()
@@ -552,13 +719,14 @@ final class AppCore {
                 }
             }
             calendarCoordinator.applyEnabled()
-            if settings.extensionsEnabled { extensionCoordinator.applySettings() }
-            extensionClipboard.startCleanup()
+            if settings.extensionsEnabled {
+                extensionCoordinator.applySettings()
+                extensionClipboard.startCleanup()
+            }
             emojiCoordinator.applyEnabled()
 
             hyperKey.healthTicker = healthTicker
             hotKeys.modifierTapMonitor.healthTicker = healthTicker
-            snippetListener.healthTicker = healthTicker
 
             hotKeys.onTogglePalette = { [weak self] in self?.paletteCoordinator.togglePalette() }
             hotKeys.onDictationPressed = { [weak self] in self?.dictationCoordinator.pressed() }
@@ -580,6 +748,10 @@ final class AppCore {
             hotKeys.onEnterRoom = { [weak self] id in self?.roomCoordinator.enterRoom(id: id) }
             hotKeys.onRunCustomWindowSize = { [weak self] id in
                 self?.windowCommandCoordinator.runCustomWindowSize(id: id)
+            }
+            hotKeys.onActivateMoodMode = { [weak self] id in
+                guard let self else { return }
+                Task { await self.moodModes.activate(modeID: id) }
             }
             hotKeys.onOpenQuicklink = { [weak self] id in
                 self?.quicklinkCoordinator.openQuicklinkFromHotKey(id: id)
@@ -616,6 +788,30 @@ final class AppCore {
             hyperKey.onProblem = { [weak self] in self?.showMessage($0, tone: .danger) }
             hyperKey.start()
 
+            timer.onMessage = { [weak self] message in self?.showMessage(message) }
+            timerNotch.start()
+            moodModes.onRemovedModeIDs = { [weak self] ids in
+                for id in ids { self?.hotKeys.setBinding(nil, for: .moodMode(id: id)) }
+            }
+            moodModes.awakeUntil = { [weak self] in self?.launcherUtilities.awakeUntil }
+            moodModes.lockPrivateVault = { [weak self] in
+                self?.privateVault.lock(closingViewer: true)
+            }
+            moodModes.setKeepAwake = { [weak self] minutes in
+                self?.launcherUtilities.setKeepAwake(minutes: minutes)
+            }
+            moodModes.showMessage = { [weak self] message, tone in
+                self?.showMessage(message, tone: tone)
+            }
+            launcherUtilities.timer = timer
+            launcherUtilities.bluetoothSwitcher = bluetoothSwitcher
+            launcherUtilities.moodModes = moodModes
+            launcherUtilities.screenOCROverlay = screenOCROverlay
+            launcherUtilities.isToolVisible = { [weak self] id in
+                guard let self else { return true }
+                return self.palette.invokedTool == id || self.visibility.isItemVisible(CommandCatalog.makeEntry(id))
+            }
+
             snippetsStore.onSnapshot = { [weak self] snapshot in
                 guard let self else { return }
                 self.snippetCoordinator.applySnippetsLauncherPresence()
@@ -638,48 +834,41 @@ final class AppCore {
         openPendingURLs()
     }
 
-    /// Settings' own process: the main app's state, loaded and kept in step, no engine started.
-    func startSettings() {
-        guard let link = ProcessLink<SettingsWire.ToMainApp, SettingsWire.ToSettings>.standardIO()
-        else { return terminate() }
-        load()
-        chatPresets.load()
-        track({ _ = $0.aiEnabled }, reproject: { $0.chatPresets.load() })
-        calendarStore.applyEnabled()
-        track({ _ = $0.calendarEnabled }, reproject: { $0.calendarStore.applyEnabled() })
-        track({ _ = $0.snippetsEnabled }, reproject: { $0.applySnippetsStoreEnabled() })
-        let mainApp = MainAppLink(link: link, mirror: makeSharedStateMirror, core: self)
-        self.mainApp = mainApp
-        hotKeys.onBindingEdit = { [weak mainApp] action, binding in
-            mainApp?.send(.setShortcut(action, binding))
+    /// Both roles apply the same window preferences and shortcut formatting.
+    func attachSettings(_ session: SettingsCore, link: MainAppLink) {
+        settingsSession = session
+        mainApp = link
+        loadPresentation()
+        hotKeys.onBindingEdit = { [weak link] action, binding in
+            link?.send(.setShortcut(action, binding))
         }
         hotKeys.reloadBindings()
-        mainApp.start()
     }
 
-    /// Stops only what Settings' process started for its panes; the main app's engines are its own.
-    func prepareSettingsForTermination() {
-        calendarStore.stop()
-        snippetsStore.stop()
-        chatGPTSubscription.stop()
-        installedAI.stop()
-    }
-
-    /// Both roles: preferences applied and stores loaded; nothing here registers, taps or polls.
     private func load() {
-        // Shorten AppKit's ~2–3s tooltip delay; registration domain, so a user default wins.
+        loadPresentation()
+        appIndex.start(settings: settings)
+        Task { await appIndex.refresh() }
+        configureInstalledAI()
+        // Before hotKeys.load even when off, because pruning reads both stores.
+        customQuickActions.load()
+        quicklinks.load()
+        if settings.snippetsEnabled { Task { await snippetsStore.start() } }
+        track({ _ = $0.snippetsFolder }, reproject: { $0.applySnippetsFolder() })
+    }
+
+    func configureInstalledAI() {
+        installedAI.launchSettings = { [aiSettings] in aiSettings.launch(for: $0) }
+        chatGPTSubscription.launchSettings = { [aiSettings] in aiSettings.launch(for: .codex) }
+    }
+
+    private func loadPresentation() {
         UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 250])
         applyAppearance()
         applyMotion()
         applyIconStyle()
         observeEffectiveAppearance()
-        appIndex.start(settings: settings)
-        Task { await appIndex.refresh() }
-        installedAI.launchSettings = { [aiSettings] in aiSettings.launch(for: $0) }
-        chatGPTSubscription.launchSettings = { [aiSettings] in aiSettings.launch(for: .codex) }
-        // Before `hotKeys.load` even when off: the prune reads both. docs/features/quicklinks.md
-        customQuickActions.load()
-        quicklinks.load()
+        observeMemoryPressure()
         hotKeys.displayName = { [weak self] action in self?.hotKeyDisplayName(for: action) }
         hotKeys.dictationEnabled = settings.dictationEnabled
         hotKeys.dictationHoldToTalk = settings.dictationMode == .pushToTalk
@@ -687,7 +876,6 @@ final class AppCore {
             guard settings.hyperKey != .none else { return nil }
             return KeyShortcut.hyperChord(includesShift: settings.hyperKeyIncludesShift)
         }
-        if settings.snippetsEnabled { Task { await snippetsStore.start() } }
         observeSharedSettings()
     }
 
@@ -698,7 +886,8 @@ final class AppCore {
             windowLayoutIDs: Set(windowLayouts.layouts.map(\.id)),
             windowRoomIDs: Set(rooms.rooms.map(\.id)),
             customWindowSizeIDs: Set(customWindowSizes.sizes.map(\.id)),
-            quickActionIDs: customQuickActions.isAvailable ? Set(customQuickActions.actions.map(\.id)) : nil)
+            quickActionIDs: customQuickActions.isAvailable ? Set(customQuickActions.actions.map(\.id)) : nil,
+            moodModeIDs: Set(moodModes.modes.map(\.id)))
     }
 
     private func openPendingURLs() {
@@ -742,6 +931,7 @@ final class AppCore {
             return settings.quicklinksEnabled && quicklinks.quicklink(id: id)?.isEnabled == true
         case .appleShortcut: return settings.appleShortcutsEnabled
         case .extensionCommand: return settings.extensionsEnabled
+        case .moodMode(let id): return moodModes.modes.contains { $0.id == id }
         case .togglePalette, .app, .settingsPane, .systemAction: return true
         }
     }
@@ -766,6 +956,8 @@ final class AppCore {
             return rooms.room(id: id)?.name
         case .customWindowSize(let id):
             return customWindowSizes.size(id: id)?.name
+        case .moodMode(let id):
+            return moodModes.modes.first { $0.id == id }?.name
         case .appleShortcut(let id):
             return appleShortcutCoordinator.name(of: id)
         case .extensionCommand(let id):
@@ -783,8 +975,10 @@ final class AppCore {
 
     func stopDictationForTermination() async {
         if settings.dictationEnabled { dictationCoordinator.prepareForTermination() }
-        dictationAudioDucker.restoreImmediately()
-        await dictationAudioDucker.waitForTransition()
+        if hasInitializedDictationAudioDucker {
+            dictationAudioDucker.restoreImmediately()
+            await dictationAudioDucker.waitForTransition()
+        }
         await dictationModels.stop()
     }
 
@@ -834,17 +1028,22 @@ final class AppCore {
         settingsFile?.flush()
         cloudSyncCoordinator.flush()
         clipboardTextIndexer?.stop()
-        emojiIndex.stop()
+        if hasInitializedClipboardStore, clipboardStore.isOpen {
+            clipboardStore.onItemsChanged = nil
+            clipboardStore.onSearchResultsChanged = nil
+            clipboardStore.close()
+        }
+        if hasInitializedEmojiIndex { emojiIndex.stop() }
         // Caps Lock first: its remap is the one teardown that outlives the process.
         hyperKey.prepareForTermination()
         extensionPower.stop()
         windowLayoutCoordinator.prepareForTermination()
         roomCoordinator.prepareForTermination()
-        inputSourceSwitcher.endSession()
-        textInjector.prepareForTermination()
-        snippetListener.stop()
+        if hasInitializedInputSourceSwitcher { inputSourceSwitcher.endSession() }
+        if hasInitializedTextInjector { textInjector.prepareForTermination() }
+        if hasInitializedSnippetListener { snippetListener.stop() }
         snippetsStore.stop()
-        aiChats.reset()
+        if hasInitializedAIChats { aiChats.reset() }
         chatGPTSubscription.stop()
         mcpOAuth.stop()
         mcp.stop()
@@ -919,7 +1118,6 @@ final class AppCore {
                 $0.hotKeys.dictationHoldToTalk = $0.settings.dictationMode == .pushToTalk
                 $0.hotKeys.dictationEnabled = $0.settings.dictationEnabled
             })
-        track({ _ = $0.snippetsFolder }, reproject: { $0.applySnippetsFolder() })
     }
 
     private func observeFeatureSwitches() {
@@ -978,7 +1176,9 @@ final class AppCore {
         track({ _ = $0.aiEnabled }, reproject: { $0.aiChatCoordinator.applyEnabled() })
         track({ _ = $0.aiEnabled }, reproject: { $0.planUsageCoordinator.applyEnabled() })
         track({ _ = $0.widgetLayout }) { core in
-            core.extensionCoordinator.applyWidgets()
+            if core.settings.extensionsEnabled || core.hasInitializedExtensionCoordinator {
+                core.extensionCoordinator.applyWidgets()
+            }
             core.widgets.layoutChanged()
             core.planUsageCoordinator.applyEnabled()
         }
@@ -1051,14 +1251,25 @@ final class AppCore {
             reproject: { _ = $0.applyInstalledAILifecycle() })
         track({ _ = $0.notesFolder }, reproject: { $0.applyNotesFolder() })
         track(
-            extensionCoordinator, { _ = $0.listingKey },
-            reproject: { $0.extensionCoordinator.applySettings() })
+            {
+                _ = $0.extensionsEnabled
+                #if DEBUG
+                    _ = $0.extensionDeveloperMode
+                #endif
+            },
+            reproject: {
+                if $0.settings.extensionsEnabled || $0.hasInitializedExtensionCoordinator {
+                    $0.extensionCoordinator.applySettings()
+                }
+                if $0.settings.extensionsEnabled { $0.extensionClipboard.startCleanup() }
+            })
         track(
             installedExtensions, { _ = $0.records },
-            reproject: { $0.extensionCoordinator.applyBackground() })
-        track(
-            extensionCoordinator, { _ = $0.bundles },
-            reproject: { $0.extensionCoordinator.applyBackground() })
+            reproject: {
+                if $0.settings.extensionsEnabled || $0.hasInitializedExtensionCoordinator {
+                    $0.extensionCoordinator.applyBackground()
+                }
+            })
         trackChatRoute()
     }
 
@@ -1161,15 +1372,6 @@ final class AppCore {
         hotKeys.retargetHyperBindings(includesShift: settings.hyperKeyIncludesShift)
     }
 
-    /// Settings lists snippets but never expands them, so it runs the store without the listener.
-    private func applySnippetsStoreEnabled() {
-        if settings.snippetsEnabled {
-            Task { await snippetsStore.start() }
-        } else {
-            snippetsStore.stop()
-        }
-    }
-
     private func applySnippetsFolder() {
         let repository = Self.snippetsRepository(for: settings)
         Task { await snippetsStore.relocate(to: repository) }
@@ -1180,7 +1382,7 @@ final class AppCore {
         Task { await notesStore.relocate(to: repository) }
     }
 
-    private static func snippetsRepository(for settings: AppSettings) -> SnippetRepository {
+    static func snippetsRepository(for settings: AppSettings) -> SnippetRepository {
         SnippetRepository(
             snippetsDirectory: AppPaths.contentFolder(settings.snippetsFolder, named: "Snippets"))
     }
@@ -1225,7 +1427,8 @@ final class AppCore {
             shortcuts: shortcuts, launcher: launcher,
             windowManagement: WindowManagementSettingsFile(
                 sizes: customWindowSizes, layouts: windowLayouts, rooms: rooms, aliases: aliases,
-                shortcuts: shortcuts))
+                shortcuts: shortcuts),
+            moodModes: moodModes)
         return SettingsBindingSet(bindings: bindings, commit: shortcuts.commit, launcher: launcher)
     }
 

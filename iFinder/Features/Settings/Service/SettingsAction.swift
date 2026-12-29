@@ -3,6 +3,7 @@ import Foundation
 
 /// Work a pane asks of the main app, because the engine or surface it needs runs only there.
 enum SettingsAction: Codable, Sendable {
+    case previewTool(NativeToolExample)
     case resetLauncherRanking
     case inspectHyperKey(diagnostics: Bool)
     case restartHyperKey
@@ -75,7 +76,7 @@ enum SettingsAction: Codable, Sendable {
 
     var presentsWindow: Bool {
         switch self {
-        case .showOnboarding: true
+        case .showOnboarding, .previewTool: true
         default: false
         }
     }

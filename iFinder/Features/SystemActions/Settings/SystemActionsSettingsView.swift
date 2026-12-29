@@ -13,6 +13,8 @@ struct SystemActionsSettingsView: View {
                 searchPrompt: "Search system actions…",
                 emptyMessage: LocalizedStringResource(
                     "system-actions-empty", defaultValue: "Nothing here yet."))
+
+            MoodModesSection(service: AppCore.shared.moodModes)
         }
         .settingsFormChrome()
         .settingsScrollTarget(.systemActions)

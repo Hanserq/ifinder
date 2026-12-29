@@ -106,21 +106,26 @@ struct InstalledAIModel: Equatable, Identifiable, Sendable {
     let efforts: [ChatGPTSubscription.Effort]
     let acceptsImages: Bool
     let supportsTools: Bool
+    /// Leaves `--effort` unset until the user chooses one when a CLI cannot report per-model defaults.
+    let prefersProviderDefaultEffort: Bool
 
     init(
         id: String, name: String, efforts: [ChatGPTSubscription.Effort] = [],
-        acceptsImages: Bool = false, supportsTools: Bool = false
+        acceptsImages: Bool = false, supportsTools: Bool = false,
+        prefersProviderDefaultEffort: Bool = false
     ) {
         self.id = id
         self.name = name
         self.efforts = efforts
         self.acceptsImages = acceptsImages
         self.supportsTools = supportsTools
+        self.prefersProviderDefaultEffort = prefersProviderDefaultEffort
     }
 
     func resolvedEffort(_ preferred: String?) -> String? {
         guard !efforts.isEmpty else { return nil }
         if let preferred, efforts.contains(where: { $0.id == preferred }) { return preferred }
+        if prefersProviderDefaultEffort { return nil }
         if efforts.contains(where: { $0.id == "high" }) { return "high" }
         return efforts.first?.id
     }
@@ -215,7 +220,8 @@ struct InstalledAIModel: Equatable, Identifiable, Sendable {
         return name.hasPrefix("Claude") ? name : "Claude " + name
     }
 
-    /// `/effort` advertises these four; a model only honours the ones it supports.
+    /// `grok models` does not report per-model effort support or defaults, so omit `--effort`
+    /// until the user explicitly chooses one from `/effort`'s advertised list.
     private static let grokEfforts = ["low", "medium", "high", "xhigh"].map {
         ChatGPTSubscription.Effort(id: $0, detail: nil)
     }
@@ -233,7 +239,9 @@ struct InstalledAIModel: Equatable, Identifiable, Sendable {
             guard let token, !token.isEmpty else { continue }
             let id = String(token)
             guard seen.insert(id).inserted else { continue }
-            models.append(InstalledAIModel(id: id, name: id, efforts: grokEfforts))
+            models.append(
+                InstalledAIModel(
+                    id: id, name: id, efforts: grokEfforts, prefersProviderDefaultEffort: true))
         }
         return models
     }

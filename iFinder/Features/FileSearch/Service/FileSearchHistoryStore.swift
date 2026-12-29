@@ -98,9 +98,12 @@ final class FileSearchHistoryStore {
     }
 
     func removePrefix(path: String) {
-        let normalized = path.hasSuffix("/") ? path : path + "/"
+        guard !path.isEmpty else { return }
+        var base = path
+        while base.count > 1 && base.hasSuffix("/") { base.removeLast() }
+        let normalized = base == "/" ? "/" : base + "/"
         let before = entries.count
-        entries.removeAll { $0.path == path || $0.path.hasPrefix(normalized) }
+        entries.removeAll { $0.path == base || $0.path.hasPrefix(normalized) }
         if entries.count != before { save() }
     }
 

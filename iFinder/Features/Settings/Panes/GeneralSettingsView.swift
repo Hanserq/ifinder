@@ -4,6 +4,7 @@ struct GeneralSettingsView: View {
     @Environment(AppCore.self) private var core
     @Environment(MainAppLink.self) private var mainApp
     @Environment(AppSettings.self) private var settings
+    @AppStorage("iFinder.motionDetail") private var motionDetail = "balanced"
     @State private var confirmingRankingReset = false
     @State private var inputSources: [InputSourceSwitcher.Option] = []
 
@@ -107,6 +108,13 @@ struct GeneralSettingsView: View {
                 Toggle(isOn: $settings.animationsEnabled) {
                     SettingsRowTitle(.generalAppearance, "Show animations")
                 }
+                Picker(selection: $motionDetail) {
+                    Text("Minimal").tag("minimal")
+                    Text("Balanced").tag("balanced")
+                    Text("Playful").tag("playful")
+                } label: {
+                    SettingsRowTitle(.generalAppearance, "Feedback")
+                }
                 LauncherGlassControls()
                 InterfaceSizeRow()
                 WindowModeRow()
@@ -178,6 +186,8 @@ struct GeneralSettingsView: View {
             }
 
             AllowedDeepLinksSection()
+
+            SystemHealthSection()
         }
         .settingsFormChrome()
         .settingsScrollTarget(.general)

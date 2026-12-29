@@ -27,10 +27,142 @@ extension SettingsSuite {
             #expect(
                 SettingsFileKey.sections == [
                     "general", "appearance", "hyperKey", "calculator", "search", "applications",
-                    "systemSettings", "systemActions", "commands", "quicklinks", "appleShortcuts", "ai",
+                    "systemSettings", "systemActions", "extensions", "commands", "quicklinks", "appleShortcuts", "ai",
                     "quickActions", "dictation", "fileSearch", "notes", "snippets", "navigation",
                     "windowManagement", "clipboard", "emoji", "calendar"
                 ])
+        }
+
+        @Test func systemActionExtensionAndMoodModeScopesStayAccurate() {
+            #expect(SyncSettingScope.category(of: .systemActionCommands) == .hotkeysAndAliases)
+            #expect(SyncSettingScope.category(of: .extensionCommands) == .hotkeysAndAliases)
+            #expect(SyncSettingScope.category(of: .moodModeShortcuts) == .hotkeysAndAliases)
+            #expect(SyncSettingScope.category(of: .moodModes) == .hotkeysAndAliases)
+            #expect(
+                SettingsSyncSource.setupFeatures(for: .moodModeShortcuts, value: .object([]))
+                    .isEmpty)
+            #expect(
+                SettingsSyncSource.setupFeatures(
+                    for: .moodModeShortcuts,
+                    value: .object([MoodMode.focusID.uuidString.lowercased(): "cmd+shift+m"]))
+                    == [.pane(.systemActions)])
+            #expect(
+                SettingsSyncSource.setupFeatures(
+                    for: .moodModeShortcuts,
+                    value: .object([MoodMode.focusID.uuidString.lowercased(): "double-tap globe"]))
+                    == [.pane(.systemActions), .modifierShortcuts])
+        }
+
+        @Test func systemActionExtensionAndMoodModeSettingsRoundTrip() throws {
+            let src = try SyncFixture("settings-rt-src")
+            let dst = try SyncFixture("settings-rt-dst")
+
+            let customID = UUID()
+            let customMode = MoodMode(
+                id: customID,
+                name: "Studio",
+                symbol: "waveform",
+                tint: .purple,
+                hideDesktopIcons: true,
+                appearance: .dark,
+                muteMicrophone: true,
+                keepAwakeMinutes: 45,
+                lockPrivateVault: false,
+                distractionAction: .hide,
+                distractionBundleIDs: ["com.tinyspeck.slackmacgap"],
+                focusShortcutName: "Studio Focus")
+            src.moodModes.addMode(customMode)
+            src.hotKeys.setBinding(.globe, for: .command(.cycleMoodMode))
+            src.aliases.setAlias("mm", for: CommandID.cycleMoodMode.rawValue)
+            src.hotKeys.setBinding(.doubleTap(.option), for: .command(.captureScreenText))
+            src.aliases.setAlias("ocr", for: CommandID.captureScreenText.rawValue)
+            src.hotKeys.setBinding(.doubleGlobe, for: .moodMode(id: customID))
+            src.hotKeys.setBinding(.doubleTap(.control), for: .moodMode(id: MoodMode.focusID))
+
+            // Export all four keys via SettingsFileFormat.
+            var exported: [SettingsFileKey: SettingsFileJSON] = [:]
+            for binding in src.bindings {
+                exported[binding.key] = binding.read()
+            }
+            let rendered = SettingsFileFormat.render(exported)
+            let jsonText = try #require(String(data: rendered, encoding: .utf8))
+            #expect(!jsonText.contains("activeModeID"))
+            #expect(!jsonText.contains("snapshot"))
+
+            let parsed = try SettingsFileFormat.parse(rendered)
+            #expect(parsed.issues.isEmpty)
+            var issues: [SettingsFileIssue] = []
+            for key in SettingsFileKey.allCases {
+                guard let value = parsed.values[key],
+                    let binding = dst.binding(for: key)
+                else { continue }
+                issues += binding.write(value)
+            }
+            issues += dst.shortcuts.commit()
+            #expect(issues.isEmpty)
+
+            #expect(dst.hotKeys.binding(for: .command(.cycleMoodMode)) == .globe)
+            #expect(dst.aliases.alias(for: CommandID.cycleMoodMode.rawValue) == "mm")
+            #expect(dst.hotKeys.binding(for: .command(.captureScreenText)) == .doubleTap(.option))
+            #expect(dst.aliases.alias(for: CommandID.captureScreenText.rawValue) == "ocr")
+            #expect(dst.moodModes.modes.first { $0.id == customID } == customMode)
+            #expect(dst.hotKeys.binding(for: .moodMode(id: customID)) == .doubleGlobe)
+            #expect(dst.hotKeys.binding(for: .moodMode(id: MoodMode.focusID)) == .doubleTap(.control))
+            #expect(dst.moodModes.activeModeID == nil)
+            #expect(dst.moodModes.snapshot == nil)
+        }
+
+        @Test func twoDeviceMergeAppliesMoodModesCommandsAndPreservesLocalStateAndConflicts() async throws {
+            let deviceA = try SyncFixture("settings-merge-a")
+            let localSnapshot = MoodSnapshot(previousDesktopIconsVisible: true, previousDarkMode: false)
+            let deviceB = try SyncFixture(
+                "settings-merge-b",
+                activeModeID: MoodMode.chillID,
+                snapshot: localSnapshot)
+
+            let customID = UUID()
+            let customMode = MoodMode(
+                id: customID,
+                name: "Deep Work",
+                symbol: "laptopcomputer",
+                tint: .indigo,
+                hideDesktopIcons: true,
+                appearance: .dark,
+                keepAwakeMinutes: 60)
+            deviceA.moodModes.addMode(customMode)
+            deviceA.hotKeys.setBinding(.globe, for: .command(.cycleMoodMode))
+            deviceA.aliases.setAlias("mm", for: CommandID.cycleMoodMode.rawValue)
+            deviceA.hotKeys.setBinding(.doubleTap(.option), for: .command(.captureScreenText))
+            deviceA.aliases.setAlias("ocr", for: CommandID.captureScreenText.rawValue)
+            deviceA.hotKeys.setBinding(.doubleGlobe, for: .moodMode(id: customID))
+            deviceA.hotKeys.setBinding(.doubleTap(.control), for: .moodMode(id: MoodMode.focusID))
+
+            // Device B already owns `.doubleGlobe` on togglePalette, so A's custom mode shortcut conflicts.
+            deviceB.hotKeys.setBinding(.doubleGlobe, for: .togglePalette)
+
+            let keys: [SettingsFileKey] = [
+                .systemActionCommands, .moodModes, .moodModeShortcuts, .extensionCommands
+            ]
+            let snapshotA = try #require(await deviceA.syncSource.snapshot())
+            var upserts: [String: Data] = [:]
+            for key in keys {
+                #expect(snapshotA[key.rawValue] != nil)
+                upserts[key.rawValue] = try #require(await deviceA.syncSource.payload(for: key.rawValue))
+            }
+
+            let deferred = await deviceB.syncSource.apply(SyncChanges(upserts: upserts))
+            #expect(deferred.isEmpty)
+
+            #expect(deviceB.hotKeys.binding(for: .command(.cycleMoodMode)) == .globe)
+            #expect(deviceB.aliases.alias(for: CommandID.cycleMoodMode.rawValue) == "mm")
+            #expect(deviceB.hotKeys.binding(for: .command(.captureScreenText)) == .doubleTap(.option))
+            #expect(deviceB.aliases.alias(for: CommandID.captureScreenText.rawValue) == "ocr")
+            #expect(deviceB.moodModes.modes.first { $0.id == customID } == customMode)
+            #expect(deviceB.hotKeys.binding(for: .moodMode(id: MoodMode.focusID)) == .doubleTap(.control))
+            #expect(deviceB.hotKeys.binding(for: .togglePalette) == .doubleGlobe)
+            #expect(deviceB.hotKeys.binding(for: .moodMode(id: customID)) == nil)
+            #expect(deviceB.moodModes.activeModeID == MoodMode.chillID)
+            #expect(deviceB.moodModes.snapshot == localSnapshot)
         }
 
         @Test(arguments: [
@@ -448,6 +580,57 @@ extension SettingsSuite {
                 let reloads = AsyncStream<Void>.makeStream()
                 repository.onMonitorEventHandled = { reloads.continuation.yield(()) }
                 return reloads.stream
+            }
+        }
+
+        @MainActor
+        private final class SyncFixture {
+            let scratch: ScratchDefaults
+            let settings: AppSettings
+            let hotKeys: HotKeyManager
+            let aliases: AliasStore
+            let visibility: VisibilityStore
+            let moodModes: MoodModeService
+            let shortcuts: HotKeySettingsFile
+            let launcher: LauncherSettingsFile
+            let bindings: [SettingsFileBinding]
+            let syncSource: SettingsSyncSource
+
+            init(
+                _ name: String,
+                activeModeID: UUID? = nil,
+                snapshot: MoodSnapshot? = nil
+            ) throws {
+                scratch = try ScratchDefaults(name)
+                if let activeModeID {
+                    scratch.defaults.set(activeModeID.uuidString, forKey: "moodModes.activeModeID")
+                }
+                if let snapshot {
+                    scratch.defaults.set(try JSONEncoder().encode(snapshot), forKey: "moodModes.snapshot")
+                }
+                settings = AppSettings(defaults: scratch.defaults, domain: scratch.name)
+                hotKeys = HotKeyManager(defaults: scratch.defaults, center: FakeHotKeyCenter())
+                aliases = AliasStore(defaults: scratch.defaults)
+                visibility = VisibilityStore(defaults: scratch.defaults)
+                moodModes = MoodModeService(defaults: scratch.defaults)
+                shortcuts = HotKeySettingsFile(hotKeys: hotKeys)
+                launcher = LauncherSettingsFile(
+                    installedEntries: { [] }, aliases: aliases, visibility: visibility,
+                    shortcuts: shortcuts, defaults: scratch.defaults)
+                bindings = [
+                    launcher.commandsBinding(for: .systemActionCommands, owner: .systemActions),
+                    SettingsFileSchema.moodModesBinding(
+                        for: .moodModes, service: moodModes, shortcuts: shortcuts),
+                    SettingsFileSchema.moodModeShortcutsBinding(
+                        for: .moodModeShortcuts, service: moodModes, shortcuts: shortcuts),
+                    launcher.commandsBinding(for: .extensionCommands, owner: .extensions)
+                ]
+                syncSource = SettingsSyncSource(
+                    bindings: bindings, commit: shortcuts.commit, settings: settings)
+            }
+
+            func binding(for key: SettingsFileKey) -> SettingsFileBinding? {
+                bindings.first { $0.key == key }
             }
         }
     }

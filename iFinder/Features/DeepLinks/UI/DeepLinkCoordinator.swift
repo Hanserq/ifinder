@@ -18,20 +18,19 @@ final class DeepLinkCoordinator {
     private let scheme: String
     private let settings: AppSettings
     private let hotKeys: HotKeyManager
-    private let paletteCoordinator: PaletteCoordinator
+    private var paletteCoordinator: PaletteCoordinator { core.paletteCoordinator }
     private let settingsCoordinator: SettingsCoordinator
     private unowned let core: AppCore
     private var isAskingConsent = false
 
     init(
         scheme: String, settings: AppSettings, hotKeys: HotKeyManager,
-        paletteCoordinator: PaletteCoordinator, settingsCoordinator: SettingsCoordinator,
+        settingsCoordinator: SettingsCoordinator,
         core: AppCore
     ) {
         self.scheme = scheme
         self.settings = settings
         self.hotKeys = hotKeys
-        self.paletteCoordinator = paletteCoordinator
         self.settingsCoordinator = settingsCoordinator
         self.core = core
     }
@@ -113,9 +112,13 @@ final class DeepLinkCoordinator {
 
     private func consentName(forKey key: String) -> String {
         if key == DeepLink.windowSizeHost { return String(localized: "Custom Size") }
-        guard let parts = DeepLinkConsentPolicy.parts(ofKey: key),
-            let action = parts.entryID == DeepLink.searchHost
-                ? .togglePalette : HotKeyAction(entryID: parts.entryID)
+        guard let parts = DeepLinkConsentPolicy.parts(ofKey: key) else { return key }
+        if parts.entryID == DeepLink.windowSizeHost {
+            let name = String(localized: "Custom Size")
+            return parts.input.isEmpty ? name : name + " · " + parts.input.summary
+        }
+        guard let action = parts.entryID == DeepLink.searchHost
+            ? .togglePalette : HotKeyAction(entryID: parts.entryID)
         else { return key }
         let name = hotKeys.displayName(of: action)
         return parts.input.isEmpty ? name : name + " · " + parts.input.summary
@@ -219,14 +222,32 @@ final class DeepLinkCoordinator {
         }
     }
 
+    private static func windowSizeInput(_ size: CustomWindowSize) -> DeepLinkInput {
+        let cleaned = size.sanitized
+        let format: (CustomWindowSize.Dimension) -> String = { dim in
+            CustomWindowSize.Dimension.numberText(dim.value) + (dim.unit == .percent ? "%" : "")
+        }
+        let fields: [String: String] = [
+            "width": format(cleaned.width),
+            "height": format(cleaned.height),
+            "anchor": cleaned.anchor.rawValue,
+            "x": String(cleaned.offset.x),
+            "y": String(cleaned.offset.y)
+        ]
+        return DeepLinkInput(arguments: .named(fields))
+    }
+
     private func runWindowSize(_ size: CustomWindowSize, source: DeepLinkSource) {
         let name = String(localized: "Custom Size")
         guard settings.windowManagementEnabled else {
             core.showMessage(String(localized: "“\(name)” is turned off"), tone: .danger)
             return
         }
+        let input = Self.windowSizeInput(size)
         runAfterConsent(
-            name: name, input: .none, key: DeepLink.windowSizeHost, asks: true, source: source
+            name: name, input: input,
+            key: DeepLinkConsentPolicy.key(entryID: DeepLink.windowSizeHost, input: input),
+            asks: true, source: source
         ) { [weak self] in
             self?.core.windowCommandCoordinator.runWindowSize(size)
         }

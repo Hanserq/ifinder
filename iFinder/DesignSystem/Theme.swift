@@ -214,6 +214,8 @@ enum Theme {
         static let settingsWindow = CGSize(width: 900, height: 700)
         /// Settings sidebar: a fixed column, as wide as System Settings' own.
         static let settingsSidebar: CGFloat = 232
+        /// Collapsed Settings sidebar: centered icon-only rail.
+        static let settingsSidebarCollapsed: CGFloat = 58
         /// The narrowest the pane column may get before a grouped row's control starts colliding.
         static let settingsDetailMinimum: CGFloat = 420
         static let settingsRowIcon: CGFloat = 20

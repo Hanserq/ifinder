@@ -4,7 +4,12 @@ import Observation
 @MainActor
 @Observable
 final class SettingsNavigationState {
-    private var history: SettingsHistory
+    private let onSelection: (SettingsTab) -> Void
+    private var history: SettingsHistory {
+        didSet {
+            if history.current != oldValue.current { onSelection(history.current) }
+        }
+    }
     private var requests = 0
     var importReport: BackupReport?
 
@@ -14,8 +19,10 @@ final class SettingsNavigationState {
         select(.backup, revealing: .section(.backupReport))
     }
 
-    init(tab: SettingsTab) {
+    init(tab: SettingsTab, onSelection: @escaping (SettingsTab) -> Void = { _ in }) {
+        self.onSelection = onSelection
         history = SettingsHistory(current: tab)
+        onSelection(tab)
     }
 
     var tab: SettingsTab { history.current }

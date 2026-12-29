@@ -123,6 +123,7 @@ extension SettingsBackup {
                 hk.binding(for: .customWindowSize(id: id)).map { (id.uuidString.lowercased(), $0) }
             })
         backup.hotkeys = hotkeys
+        backup.gatherMoodModes(from: core.moodModes, hotKeys: core.hotKeys)
 
         backup.customCommands = core.customCommands.commands
         if includingQuicklinks { try backup.gatherQuicklinks(from: core.quicklinks) }
@@ -141,6 +142,62 @@ extension SettingsBackup {
         // An empty array replaces the recipient's entire library.
         guard store.isAvailable else { throw .storageUnavailable }
         quicklinks = store.quicklinks
+    }
+
+    /// Definitions and bindings only; active mode and device recovery snapshot stay local.
+    mutating func gatherMoodModes(from service: MoodModeService, hotKeys: HotKeyManager) {
+        moodModes = service.modes
+        var nextHotkeys = hotkeys ?? HotkeyBackup()
+        nextHotkeys.moodModes = Dictionary(
+            uniqueKeysWithValues: hotKeys.boundMoodModeIDs.compactMap { id in
+                hotKeys.binding(for: .moodMode(id: id)).map { (id.uuidString.lowercased(), $0) }
+            })
+        hotkeys = nextHotkeys
+    }
+
+    func applyMoodModes(
+        to service: MoodModeService, hotKeys: HotKeyManager, into summary: inout ApplySummary
+    ) {
+        if let moodModes {
+            summary.moodModes += Self.applyMoodModeDefinitions(moodModes, to: service)
+        }
+        guard let bindings = hotkeys?.moodModes else { return }
+        for (key, binding) in bindings.sorted(by: { $0.key < $1.key }) {
+            guard let id = Self.resolveMoodModeID(key, in: service) else {
+                summary.missingTargets += 1
+                continue
+            }
+            summary.apply(binding, for: .moodMode(id: id), using: hotKeys)
+        }
+    }
+
+    private static func applyMoodModeDefinitions(
+        _ incoming: [MoodMode], to service: MoodModeService
+    ) -> Int {
+        var seen = Set<UUID>()
+        var hasNeutral = false
+        var valid: [MoodMode] = []
+        for var mode in incoming {
+            guard seen.insert(mode.id).inserted else { continue }
+            if mode.isNeutral {
+                guard !hasNeutral else { continue }
+                hasNeutral = true
+            }
+            if let shortcut = mode.focusShortcutName {
+                mode.focusShortcutName = MoodMode.sanitizedShortcutName(shortcut)
+            }
+            valid.append(mode)
+        }
+        guard !valid.isEmpty else { return 0 }
+        service.replaceModes(valid)
+        return valid.count
+    }
+
+    private static func resolveMoodModeID(_ rawID: String, in service: MoodModeService) -> UUID? {
+        guard let id = UUID(uuidString: rawID),
+            service.modes.contains(where: { $0.id == id })
+        else { return nil }
+        return id
     }
 
     func apply(to core: AppCore, into summary: inout ApplySummary) {
@@ -163,6 +220,10 @@ extension SettingsBackup {
         if let customWindowSizes {
             summary.customWindowSizes +=
                 core.customWindowSizeCoordinator.replaceCustomWindowSizes(customWindowSizes)
+        }
+        // Before the hotkeys, so a restored binding has its mood mode to attach to.
+        if let moodModes {
+            summary.moodModes += Self.applyMoodModeDefinitions(moodModes, to: core.moodModes)
         }
         if let hotkeys { applyHotkeys(hotkeys, to: core, into: &summary) }
         if let raw = settings?.hyperKey, let key = HyperKeyPhysicalKey(rawValue: raw), key != .none {
@@ -391,7 +452,7 @@ extension SettingsBackup {
             settings.windowManagementShowInLauncher = flag
             count += 1
         }
-        if let gap = s.windowGap {
+        if let gap = s.windowGap, WindowPlacementEngine.gapRange.contains(gap) {
             settings.windowGap = gap
             count += 1
         }
@@ -531,6 +592,9 @@ extension SettingsBackup {
                 return nil
             }
             return .customWindowSize(id: id)
+        }
+        apply(hotkeys.moodModes) {
+            Self.resolveMoodModeID($0, in: core.moodModes).map(HotKeyAction.moodMode)
         }
         apply(hotkeys.quicklinks) {
             guard let id = UUID(uuidString: $0), core.quicklinks.quicklink(id: id) != nil else { return nil }

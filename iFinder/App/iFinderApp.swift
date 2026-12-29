@@ -16,7 +16,19 @@ enum iFinderLaunch {
         if ProcessRole.current == .settings {
             SettingsApp.main()
         } else {
-            iFinderApp.main()
+            do {
+                switch try MainInstance.claim(in: AppPaths.applicationSupport()) {
+                case .primary(let instance):
+                    withExtendedLifetime(instance) { iFinderApp.main() }
+                case .existing(let pid):
+                    LaunchRelay(pid: pid).run()
+                }
+            } catch {
+                let app = NSApplication.shared
+                app.setActivationPolicy(.regular)
+                app.activate()
+                NSAlert(error: error).runModal()
+            }
         }
     }
 }
@@ -57,7 +69,9 @@ struct iFinderApp: App {
     /// Writes through `AppSettings`: dragging the item out must stop the clock and move the picker.
     private var calendarMenuBarInsertion: Binding<Bool> {
         let settings = AppCore.shared.settings
-        let isInserted = settings.calendarMenuBarDisplay != .disabled && !isCalendarMenuBarHiddenWhenEmpty
+        let isEnabled = settings.calendarMenuBarDisplay != .disabled
+        let isHiddenWhenEmpty = isEnabled && isCalendarMenuBarHiddenWhenEmpty
+        let isInserted = isEnabled && !isHiddenWhenEmpty
         return Binding(
             get: { isInserted },
             set: { inserted in
@@ -66,7 +80,7 @@ struct iFinderApp: App {
                     settings.calendarMenuBarDisplay = .meetingIcon
                 } else {
                     // SwiftUI echoes our own removal back; only a drag-out means "turn it off".
-                    guard !isCalendarMenuBarHiddenWhenEmpty, settings.calendarMenuBarDisplay != .disabled
+                    guard settings.calendarMenuBarDisplay != .disabled, !isCalendarMenuBarHiddenWhenEmpty
                     else { return }
                     settings.calendarMenuBarDisplay = .disabled
                 }

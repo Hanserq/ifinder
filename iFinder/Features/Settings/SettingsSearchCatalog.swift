@@ -21,6 +21,12 @@ struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
         self.init(.row(anchor, localized), localized, keywords + [title.key])
     }
 
+    /// LauncherItemRow uses the same localized name as its search target.
+    init(builtIn command: CommandID, keywords: [String]) {
+        let title = command.name
+        self.init(.row(.extensionsBuiltIn, title), title, keywords + [command.englishName, "hotkey", "alias"])
+    }
+
     /// A whole group, for a result no single row answers — a list, or a section's master switch.
     init(group anchor: SettingsAnchor, _ title: LocalizedStringResource, keywords: [String] = []) {
         self.init(.section(anchor), title.resolved(), keywords + [title.key])
@@ -157,6 +163,9 @@ enum SettingsSearchCatalog {
             .generalAppearance, "Show animations",
             keywords: ["motion", "transitions", "reduce motion", "effects", "instant"]),
         .init(
+            .generalAppearance, "Feedback",
+            keywords: ["minimal", "balanced", "playful", "animation", "motion", "motion detail"]),
+        .init(
             .generalAppearance, "Interface size",
             keywords: ["text size", "font size", "scale", "zoom", "bigger", "larger", "legible"]),
         .init(
@@ -194,7 +203,19 @@ enum SettingsSearchCatalog {
             keywords: ["reset", "history", "order", "privacy"]),
         .init(
             group: .generalDeepLinks, "Deeplinks",
-            keywords: ["link", "url", "ifinder://", "allow", "karabiner", "shortcuts", "automation"])
+            keywords: ["link", "url", "ifinder://", "allow", "karabiner", "shortcuts", "automation"]),
+        .init(
+            group: .generalSystemHealth, "System Health",
+            keywords: ["diagnostics", "health", "version", "bundle", "status"]),
+        .init(
+            .generalSystemHealth, "Memory & Footprint",
+            keywords: ["memory", "ram", "footprint", "phys_footprint", "process", "size", "index"]),
+        .init(
+            .generalSystemHealth, "Permissions Status",
+            keywords: ["permissions", "screen recording", "microphone", "bluetooth", "tcc"]),
+        .init(
+            .generalSystemHealth, "Backup & Rollback",
+            keywords: ["backup", "rollback", "previous", "reveal", "app", "version"])
     ]
 
     private static let applications: [SettingsSearchEntry] = [
@@ -225,7 +246,13 @@ enum SettingsSearchCatalog {
             keywords: ["sleep", "lock", "restart", "shut down", "empty trash"]),
         .init(
             .systemActionsSystemActions, "Enable System Actions",
-            keywords: ["hide", "visibility"])
+            keywords: ["hide", "visibility"]),
+        .init(
+            group: .systemActionsMoodModes, "Privacy & Focus Shield",
+            keywords: ["mood", "modes", "present", "chill", "restore", "microphone", "keep awake"]),
+        .init(
+            .systemActionsMoodModes, "Switch Mood Shortcut",
+            keywords: ["cycle", "mode", "hotkey", "hyper key"])
     ]
 
     private static let commands: [SettingsSearchEntry] = [
@@ -289,9 +316,8 @@ enum SettingsSearchCatalog {
             pane: .widgets,
             keywords: [
                 "weather", "clocks", "agenda", "memory", "network", "cpu", "now playing",
-                "flight number", LauncherWidget.flightTracker.title, "flight tracker",
-                String(localized: "Show Widgets in Compact Mode"), "compact mode"
-            ])
+                String(localized: "Show Widgets in Compact Mode"), "compact mode", "widget gallery"
+            ] + NativeWidget.allCases.map(\.title))
     ]
 
     private static let fallbacks: [SettingsSearchEntry] = [
@@ -354,7 +380,50 @@ enum SettingsSearchCatalog {
 
     private static let extensions: [SettingsSearchEntry] =
         [
-            .init(pane: .extensions, keywords: ["plugins", "add-ons", "store"])
+            .init(pane: .extensions, keywords: ["plugins", "add-ons", "store"]),
+            .init(group: .extensionsBuiltIn, "Built-in Extensions", keywords: ["utilities", "tools"]),
+            .init(
+                group: .extensionsExamples, "Examples",
+                keywords: ["try", "productivity", "creative", "macos", "developer", "remind", "event",
+                           "scratch", "shelf", "pomo", "pomodoro", "pomo history", "focus", "drives",
+                           "kb brightness", "keep awake", "clean", "case", "qr", "color", "json",
+                           "epoch", "http", "diff", "regex"]),
+            .init(group: .extensionsWebProviders, "Built-in Web Providers", keywords: ["network", "suggestions"]),
+            .init(group: .extensionsSystemUtilities, "Built-in System Utilities", keywords: ["local", "macOS"]),
+            .init(builtIn: .captureScreenText, keywords: ["capture", "text", "recognition", "ocr"]),
+            .init(builtIn: .cycleBluetoothAudio, keywords: ["bt", "audio", "headphones", "output"]),
+            .init(builtIn: .toggleTimer, keywords: ["countdown", "pomo", "pomodoro", "focus", "focus history", "notch", "dynamic island"]),
+            .init(builtIn: .startStopwatch, keywords: ["sw", "elapsed"]),
+            .init(builtIn: .openPortManager, keywords: ["ports", "lsof", "pid", "listener"]),
+            .init(builtIn: .openMediaActions, keywords: ["img", "photo", "exif", "merge", "split"]),
+            .init(builtIn: .openOfflineTranslate, keywords: ["tr", "translation", "language", "on-device"]),
+            .init(
+                .extensionsWebProviders, "Google suggestions",
+                keywords: ["google", "g", "web", "autocomplete", "suggestions", "search"]),
+            .init(
+                .extensionsWebProviders, "Wikipedia suggestions",
+                keywords: ["wikipedia", "wiki", "web", "article", "suggestions"]),
+            .init(
+                .extensionsWebProviders, "YouTube search",
+                keywords: ["youtube", "yt", "web", "video", "api", "quota", "suggestions"]),
+            .init(
+                .extensionsSystemUtilities, "Public IP lookup (ipify)",
+                keywords: ["ip", "my ip", "ipify", "public ip", "ipv4", "wifi", "network"]),
+            .init(
+                .extensionsSystemUtilities, "Search Homebrew while typing",
+                keywords: ["brew", "homebrew", "package", "cli", "formula"]),
+            .init(
+                .extensionsSystemUtilities, "Local system & productivity tools",
+                keywords: [
+                    "qr", "keep awake", "kill", "color", "kb brightness",
+                    "keyboard brightness", "wa", "utilities"
+                ]),
+            .init(
+                .extensionsSystemUtilities, "Developer & text tools",
+                keywords: [
+                    "json", "jfmt", "b64", "b64enc", "b64dec", "base64",
+                    "urlenc", "urldec", "uuid", "format", "encode", "dev"
+                ])
         ] + ExtensionsSettingsView.searchRows
 
     static let extensionRows: [SettingsSearchEntry] = [

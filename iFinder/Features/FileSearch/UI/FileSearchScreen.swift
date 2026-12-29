@@ -83,7 +83,27 @@ struct FileSearchScreen: PaletteScreen {
     }
 
     func body(selection: Int, scroll: ScrollIntent) -> AnyView {
-        AnyView(content(selection: selection, scroll: scroll))
+        let choices = rows.map(\.url)
+        return AnyView(
+            VStack(spacing: 0) {
+                if !choices.isEmpty || session.batch.busy || session.batch.summary != nil {
+                    FileBatchBar(selection: session.batch, choices: choices,
+                                 onFocus: { vm.isBrowsingResults = true },
+                                 perform: core.fileSearchCoordinator.performBatch)
+                        .disabled(session.state != .ready && !session.batch.busy)
+                }
+                content(selection: selection, scroll: scroll)
+            }
+            .onChange(of: choices) { _, updated in
+                if updated.isEmpty, session.state == .ready, !session.batch.busy,
+                    session.batch.summary == nil
+                {
+                    session.batch.cancel()
+                } else {
+                    session.batch.retain(updated)
+                }
+            }
+            .onDisappear { session.batch.cancel() })
     }
 
     @ViewBuilder
@@ -107,13 +127,14 @@ struct FileSearchScreen: PaletteScreen {
                     Group {
                         if vm.fileSearchViewMode == .grid {
                             FileSearchGrid(
-                                title: heading,
+                                title: heading, batch: session.batch,
                                 results: rows,
                                 selectedID: selected?.id,
                                 scroll: scroll,
                                 blurred: core.settings.fileSearchBlurPreviews,
                                 onClearHistory: clearAction,
                                 onSelect: { result in
+                                    session.batch.click(result.url, among: rows.map(\.url))
                                     vm.selection = rows.firstIndex(of: result) ?? 0
                                     vm.isBrowsingResults = true
                                 },
@@ -127,12 +148,13 @@ struct FileSearchScreen: PaletteScreen {
                             )
                         } else {
                             FileSearchList(
-                                title: heading,
+                                title: heading, batch: session.batch,
                                 results: rows,
                                 selectedID: selected?.id,
                                 scroll: scroll,
                                 onClearHistory: clearAction,
                                 onSelect: { result in
+                                    session.batch.click(result.url, among: rows.map(\.url))
                                     vm.selection = rows.firstIndex(of: result) ?? 0
                                     vm.isBrowsingResults = true
                                 },
@@ -204,6 +226,53 @@ struct FileSearchScreen: PaletteScreen {
 
 @MainActor
 enum FileSearchActionsMenu {
+    private static var activeMediaTasks: [URL: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    static func cancelMediaActions() {
+        let tasks = activeMediaTasks.values.map(\.task)
+        activeMediaTasks.removeAll()
+        for task in tasks { task.cancel() }
+    }
+
+    private static func runMediaAction(
+        source: URL,
+        core: AppCore,
+        work: @escaping @Sendable (URL) throws -> [URL],
+        successMessage: @escaping @MainActor ([URL]) -> String
+    ) {
+        guard activeMediaTasks[source] == nil else {
+            core.showMessage(String(localized: "Already processing \(source.lastPathComponent)"))
+            return
+        }
+        let id = UUID()
+        let task = Task(priority: .userInitiated) { @MainActor in
+            let worker = Task.detached(priority: .userInitiated) {
+                Result { try work(source) }
+            }
+            let outcome = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            if activeMediaTasks[source]?.id == id {
+                activeMediaTasks.removeValue(forKey: source)
+            }
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .success(let outs):
+                guard !outs.isEmpty else {
+                    core.showMessage(String(localized: "No output files were created."), tone: .danger)
+                    return
+                }
+                NSWorkspace.shared.activateFileViewerSelecting(outs)
+                core.showMessage(successMessage(outs))
+            case .failure(let err):
+                core.showMessage(err.localizedDescription, tone: .danger)
+            }
+        }
+        activeMediaTasks[source] = (id, task)
+    }
+
     static func content(
         result: FileSearchResult, core: AppCore, target: PasteTarget?,
         favorites: FavoriteActions? = nil
@@ -241,6 +310,45 @@ enum FileSearchActionsMenu {
                 title: "Play \(moment.timestamp) · \(moment.excerpt.prefix(48))", systemImage: "play.circle"
             ) { coordinator.open(result.selecting(moment)) }
         }
+        let isProcessingMedia = activeMediaTasks[result.url] != nil
+        let mediaItems: [PopoverMenuItem]
+        if !result.isDirectory && LocalMediaActionsService.canProcessImage(result.url) {
+            mediaItems = [
+                PopoverMenuItem(
+                    title: String(localized: "Compress Image"),
+                    systemImage: "arrow.down.right.and.arrow.up.left",
+                    isEnabled: !isProcessingMedia, startsSection: true
+                ) {
+                    runMediaAction(
+                        source: result.url, core: core,
+                        work: { [try LocalMediaActionsService.compressImage(at: $0)] },
+                        successMessage: { String(localized: "Saved \($0[0].lastPathComponent)") })
+                },
+                PopoverMenuItem(
+                    title: String(localized: "Strip Image Metadata"), systemImage: "eye.slash",
+                    isEnabled: !isProcessingMedia
+                ) {
+                    runMediaAction(
+                        source: result.url, core: core,
+                        work: { [try LocalMediaActionsService.stripMetadata(at: $0)] },
+                        successMessage: { String(localized: "Saved \($0[0].lastPathComponent)") })
+                }
+            ]
+        } else if !result.isDirectory && LocalMediaActionsService.canProcessPDF(result.url) {
+            mediaItems = [
+                PopoverMenuItem(
+                    title: String(localized: "Split PDF into Pages"),
+                    systemImage: "scissors", isEnabled: !isProcessingMedia, startsSection: true
+                ) {
+                    runMediaAction(
+                        source: result.url, core: core,
+                        work: { try LocalMediaActionsService.splitPDF(at: $0) },
+                        successMessage: { String(localized: "Split into \($0.count) PDF pages") })
+                }
+            ]
+        } else {
+            mediaItems = []
+        }
         let items =
             [
                 PopoverMenuItem(
@@ -255,7 +363,7 @@ enum FileSearchActionsMenu {
                 PopoverMenuItem(title: String(localized: "Share…"), systemImage: "square.and.arrow.up") {
                     coordinator.share(result)
                 }
-            ] + favorites.items + [
+            ] + mediaItems + favorites.items + [
                 PopoverMenuItem(
                     title: String(localized: "Copy File"), systemImage: "doc.on.clipboard",
                     startsSection: true,

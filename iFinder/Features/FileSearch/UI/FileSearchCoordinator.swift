@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Darwin
 import SwiftUI
 import FileIndexing
 
@@ -331,7 +332,25 @@ final class FileSearchCoordinator {
 
     /// macOS's own share sheet, anchored to the palette's trailing edge so the row stays beside it.
     func share(_ result: FileSearchResult) {
-        guard let provider = NSItemProvider(contentsOf: result.url),
+        sharePicker?.delegate = nil
+        sharePicker?.close()
+        sharePicker = nil
+        let url = result.url
+        let resolved = url.resolvingSymlinksInPath()
+        let protectedRoot = core.privateVault.vaultDirectory.deletingLastPathComponent()
+        let policy = currentPolicy()
+        guard url.isFileURL, url.host?.isEmpty != false, url.path != "/",
+            PrivateVaultStorage.validComponent(url.lastPathComponent),
+            policy.allowsHistory(at: result.id),
+            !FileSearchPolicy.isInternalStorage(url.path),
+            !FileSearchPolicy.isInternalStorage(resolved.path),
+            !PrivateVaultStorage.contains(protectedRoot, url),
+            !PrivateVaultStorage.contains(url, protectedRoot),
+            !PrivateVaultStorage.contains(protectedRoot, resolved),
+            !PrivateVaultStorage.contains(resolved, protectedRoot),
+            let source = FileBatchSource(result, policy: policy, protectedRoot: protectedRoot),
+            source.isCurrent,
+            let provider = NSItemProvider(contentsOf: source.url),
             let anchor = paletteCoordinator.anchorView
         else { return }
         let picker = NSSharingServicePicker(items: [provider])
@@ -367,11 +386,41 @@ final class FileSearchCoordinator {
     }
 
     func trash(_ result: FileSearchResult) {
+        let url = result.url
+        let isDirectory = result.isDirectory
+        let pathID = result.id
+        let policy = currentPolicy()
+        let protectedRoot = core.privateVault.vaultDirectory.deletingLastPathComponent()
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    try FileManager.default.trashItem(at: result.url, resultingItemURL: nil)
+                let allowed = try await Task.detached(priority: .userInitiated) { () -> Bool in
+                    let resolved = url.resolvingSymlinksInPath()
+                    var info = stat()
+                    guard url.isFileURL, url.host?.isEmpty != false, url.path != "/",
+                        PrivateVaultStorage.validComponent(url.lastPathComponent),
+                        policy.allowsHistory(at: pathID),
+                        !FileSearchPolicy.isInternalStorage(url.path),
+                        !FileSearchPolicy.isInternalStorage(resolved.path),
+                        !PrivateVaultStorage.contains(protectedRoot, url),
+                        !PrivateVaultStorage.contains(url, protectedRoot),
+                        !PrivateVaultStorage.contains(protectedRoot, resolved),
+                        !PrivateVaultStorage.contains(resolved, protectedRoot),
+                        lstat(url.path, &info) == 0,
+                        (info.st_mode & S_IFMT) == (isDirectory ? S_IFDIR : S_IFREG)
+                    else { return false }
+                    let expected = FileBatchSource.Identity(info)
+                    var recheck = stat()
+                    guard lstat(url.path, &recheck) == 0,
+                        FileBatchSource.Identity(recheck) == expected
+                    else { return false }
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    return true
                 }.value
+                guard allowed else {
+                    core.showMessage(
+                        String(localized: "This item can’t be moved to Trash."), tone: .danger)
+                    return
+                }
                 core.videoScenes.forget(result)
                 core.fileSearchHistory.remove(path: result.id)
                 session.remove(result)
@@ -381,6 +430,75 @@ final class FileSearchCoordinator {
                     title: String(localized: "Couldn’t Move \(result.name) to Trash"),
                     message: error.localizedDescription,
                     symbol: "trash", tone: .danger)
+            }
+        }
+    }
+}
+
+extension FileSearchCoordinator {
+    func performBatch(_ action: FileBatchAction) {
+        let selection = session.batch
+        let rows = session.results.filter { selection.checked.contains($0.url) }
+        guard session.state == .ready, !rows.isEmpty, rows.count == selection.checked.count,
+            let anchor = paletteCoordinator.anchorView else { return }
+        let revision = session.revision
+        let policy = currentPolicy()
+        let protectedRoot = core.privateVault.vaultDirectory.deletingLastPathComponent()
+        selection.run { [self] in
+            @MainActor
+            func valid() -> Bool {
+                !Task.isCancelled && palette.mode == .fileSearch && palette.isVisible
+                    && settings.fileSearchEnabled && session.revision == revision
+                    && currentPolicy() == policy
+            }
+            let sources = await Task.detached(priority: .userInitiated) {
+                rows.compactMap { FileBatchSource($0, policy: policy, protectedRoot: protectedRoot) }
+            }.value
+            guard valid() else { return }
+            switch action {
+            case .share:
+                let allCurrent = await Task.detached(priority: .userInitiated) {
+                    sources.count == rows.count && sources.allSatisfy(\.isCurrent)
+                }.value
+                guard valid() else { return }
+                guard allCurrent else {
+                    selection.summary = String(localized: "Some files changed. Check your selection.")
+                    return
+                }
+                if let shared = await selection.share.present(sources.map(\.url), from: anchor), valid() {
+                    selection.finish(shared ? sources.map(\.url) : [], total: rows.count)
+                }
+            case .move:
+                guard let url = FileBatchSelection<URL>.chooseDestination(String(localized: "Move Here")),
+                    valid() else { return }
+                guard let destination = FileBatchSource.Destination(url, protectedRoot: protectedRoot) else {
+                    selection.summary = String(localized: "Choose another folder.")
+                    return
+                }
+                var moved: [URL] = []
+                for source in sources {
+                    guard valid(), session.results.contains(where: { $0.url == source.url }) else { break }
+                    let worker = Task.detached(priority: .userInitiated) {
+                        !source.overlaps(sources) && source.move(to: destination)
+                    }
+                    let success = await withTaskCancellationHandler {
+                        await worker.value
+                    } onCancel: { worker.cancel() }
+                    selection.progress += 1
+                    guard success, let row = rows.first(where: { $0.url == source.url }) else { continue }
+                    moved.append(source.url)
+                    core.fileSearchHistory.removePrefix(path: row.id)
+                    core.videoScenes.forgetPath(row.id, isDirectory: row.isDirectory)
+                    core.contentIndex.purgePath(row.id, isDirectory: row.isDirectory)
+                    session.remove(row)
+                }
+                selection.finish(moved, total: rows.count)
+                if !moved.isEmpty { indexer.rebuild() }
+                if moved.count < rows.count, !Task.isCancelled {
+                    selection.summary = String(localized: "\(moved.count) moved. Check names, access and volume.")
+                }
+            case .restore:
+                break
             }
         }
     }

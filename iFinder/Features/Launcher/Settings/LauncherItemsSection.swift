@@ -102,6 +102,7 @@ struct LauncherItemsList: View {
 /// One launcher item's row; a table cell hosts it and hands it new entries as the list scrolls.
 struct LauncherItemRow: View {
     let entry: AppEntry
+    var anchor: SettingsAnchor?
     @Environment(VisibilityStore.self) private var visibility
     @Environment(HotKeyManager.self) private var hotKeys
     @Environment(\.isEnabled) private var isEnabled
@@ -119,7 +120,7 @@ struct LauncherItemRow: View {
     }
 
     var body: some View {
-        SettingsRow(title: entry.name, subtitle: shortcutStatus) {
+        SettingsRow(title: entry.name, subtitle: shortcutStatus, anchor: anchor) {
             // Keyed so a reused cell seeds the new entry's icon on its first frame.
             AppIconView(app: entry)
                 .frame(width: SettingsListMetrics.iconSize, height: SettingsListMetrics.iconSize)

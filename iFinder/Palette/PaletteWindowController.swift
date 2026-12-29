@@ -7,10 +7,12 @@ import SwiftUI
 final class PaletteWindowController: NSObject, NSWindowDelegate {
     private unowned let core: AppCore
     private var panel: PalettePanel?
+    private var vaultViewerClosedAt: Date?
     private(set) var previousApp: NSRunningApplication?
     /// Our key window at summon time, so hiding hands focus back to Settings, not a stale app.
     private(set) weak var previousOwnWindow: NSWindow?
     private(set) var previousTarget: InjectionTarget?
+    private var releaseTask: Task<Void, Never>?
     private var popToRootTimer: Timer?
     // Reopen beat the timeout, so select the preserved query.
     private var queryWasPreserved = false
@@ -50,6 +52,36 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         quickLook.onKeyLost = { [unowned core] in
             core.paletteCoordinator.hidePalette(restoreFocus: false)
         }
+        if core.hasInitializedPrivateVaultViewer {
+            attachPrivateVaultViewer(core.privateVaultViewer)
+        }
+    }
+
+    func attachPrivateVaultViewer(_ viewer: PrivateVaultViewerController) {
+        viewer.onClosed = { [weak self] in
+            self?.core.updateVaultIdleWatch()
+            guard let self, self.canRestoreVaultFocus else { return }
+            self.vaultViewerClosedAt = Date()
+            NSApp.activate(ignoringOtherApps: true)
+            self.panel?.makeKeyAndOrderFront(nil)
+            self.core.palette.isBrowsingResults = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canRestoreVaultFocus,
+                    !self.core.privateVaultViewer.isOpen
+                else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                self.panel?.makeKeyAndOrderFront(nil)
+                self.core.palette.isBrowsingResults = true
+            }
+        }
+        viewer.onResignKey = { [weak self] in
+            self?.noteVaultViewerKeyLost()
+        }
+    }
+
+    private var canRestoreVaultFocus: Bool {
+        isVisible && core.palette.mode == .privateVault && core.privateVault.status.isUnlocked
+            && !core.isShowingDialog && NSApp.isActive
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
@@ -61,6 +93,8 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     var anchorView: NSView? { panel?.isVisible == true ? panel?.contentView : nil }
 
     func show() {
+        releaseTask?.cancel()
+        releaseTask = nil
         Signposts.interval("PaletteWindowController.show") {
             core.palette.focusToken = UUID()
             let key = NSApp.keyWindow
@@ -88,7 +122,9 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
             // Events go stale while the palette is closed, and the countdown only ticks while up.
             core.calendarCoordinator.paletteDidShow()
             core.palette.noteVisible(true)
-            core.clipboardStore.setTextSearchActive(true)
+            if core.settings.clipboardEnabled {
+                core.clipboardStore.setTextSearchActive(true)
+            }
             // Non-activating, so summoning never raises our own aux windows behind it.
             panel.makeKeyAndOrderFront(nil)
             panel.orderFrontRegardless()
@@ -129,15 +165,51 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
 
     /// A local monitor sees the key before menu dispatch; returning nil swallows it.
     private func installKeyDownMonitor() {
+        if let keyDownMonitor { NSEvent.removeMonitor(keyDownMonitor) }
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let panel else { return event }
             let menu = NSApp.keyWindow as? MenuPanel
             if panel.isKeyWindow || menu?.parent === panel, performExtensionShortcut(event, in: panel) {
                 return nil
             }
+            if panel.isKeyWindow, self.handleBatchKey(event) { return nil }
             guard panel.isKeyWindow, Self.commandCharacter(from: event) == "v" else { return event }
             return self.attachPastedFile() ? nil : event
         }
+    }
+
+    private static func isSelectAllCommand(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else {
+            return false
+        }
+        if let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
+            return chars.lowercased() == "a"
+        }
+        return ASCIIKeyboardLayout.character(for: event)?.lowercased() == "a"
+    }
+
+    private func handleBatchKey(_ event: NSEvent) -> Bool {
+        let vm = core.palette
+        guard event.keyCode == 53 || event.keyCode == 49 || Self.isSelectAllCommand(event),
+            vm.mode == .fileSearch || vm.mode == .privateVault,
+            !vm.menuOpen, !vm.isComposing, !core.isShowingDialog, NSApp.modalWindow == nil
+        else { return false }
+        if vm.mode == .fileSearch {
+            let rows = core.fileSearch.results
+            let index = vm.clampedSelection(rowCount: rows.count)
+            return core.fileSearch.batch.handleKey(
+                event, focused: rows.indices.contains(index) ? rows[index].url : nil,
+                choices: rows.map(\.url), browsing: vm.isBrowsingResults)
+        }
+        let vault = core.privateVault
+        guard vault.status.isUnlocked else { return false }
+        let rows = PrivateVaultScreen.buildRows(
+            status: vault.status, batchFolder: vm.vaultBatchFolder, folderID: vm.vaultFolderID,
+            folderSubpath: vm.vaultFolderSubpath, query: vm.query)
+        let index = vm.clampedSelection(rowCount: rows.count)
+        return vault.launcherSelection.handleKey(
+            event, focused: rows.indices.contains(index) ? rows[index].selectableID : nil,
+            choices: rows.compactMap(\.selectableID), browsing: vm.isBrowsingResults)
     }
 
     private func performExtensionShortcut(_ event: NSEvent, in panel: PalettePanel) -> Bool {
@@ -173,10 +245,16 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         core.roomCoordinator.paletteDidHide()
         quickLook.close()
         core.palette.noteVisible(false)
+        if core.palette.mode == .fileSearch { core.fileSearch.batch.cancel() }
+        if core.palette.mode == .privateVault { core.privateVault.launcherSelection.cancel() }
         core.privateVault.lockFromLauncher()
         core.palette.resetVaultNavigation()
-        core.extensionCoordinator.shown?.screen.paletteDidHide()
-        core.clipboardStore.setTextSearchActive(false)
+        if core.hasInitializedExtensionCoordinator {
+            core.extensionCoordinator.shown?.screen.paletteDidHide()
+        }
+        if core.settings.clipboardEnabled {
+            core.clipboardStore.setTextSearchActive(false)
+        }
         // Drop the anchor, so the next summon re-resolves for the screen in use then.
         anchor = nil
         // The guides must never outlive the panel they point at.
@@ -186,8 +264,11 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         ImageThumbnail.purgePreviews()
         FilePreviewThumbnail.purgePreviews()
         VideoFrameThumbnailCache.purge()
+        PrivateVaultLauncherThumbnailCache.purge()
         IconCache.purgeFitted()
-        if let screen = core.extensionCoordinator.shown?.screen, screen.usesNavigation || screen.form != nil {
+        if core.hasInitializedExtensionCoordinator,
+            let screen = core.extensionCoordinator.shown?.screen, screen.usesNavigation || screen.form != nil
+        {
             popToRootNow()
         } else if core.palette.mode == .privateVault {
             popToRootNow()
@@ -222,11 +303,49 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     }
 
     /// The screen only: a conversation is not a typed query, and `Opens To` decides its lifetime.
-    private func popToRoot() {
+    private func popToRoot(scheduleRelease: Bool = true) {
         core.fileSearch.cancel()
         // The panel is ordered out, so this can't wait for the view's own mode change.
-        core.extensionCoordinator.closeScreen()
+        if core.hasInitializedExtensionCoordinator {
+            core.extensionCoordinator.closeScreen()
+        }
         core.palette.prepare(mode: .launcher)
+        if scheduleRelease && !isVisible {
+            releaseTask?.cancel()
+            releaseTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(12), tolerance: .seconds(1)) } catch { return }
+                self?.releaseHiddenPanel(force: false)
+            }
+        }
+    }
+
+    /// Releases a hidden panel and its SwiftUI hosting tree (the window reader retains its panel).
+    /// When `force` is true (e.g., memory pressure), also tears down during the preservation timeout
+    /// after resetting to root.
+    func releaseHiddenPanel(force: Bool = true) {
+        guard let panel, !panel.isVisible, !core.palette.menuOpen, !core.isShowingDialog else {
+            return
+        }
+        if !force {
+            guard popToRootTimer == nil, core.palette.mode == .launcher else { return }
+        }
+        popToRootTimer?.invalidate()
+        popToRootTimer = nil
+        releaseTask?.cancel()
+        releaseTask = nil
+        if force {
+            popToRoot(scheduleRelease: false)
+        }
+        if let keyDownMonitor { NSEvent.removeMonitor(keyDownMonitor) }
+        keyDownMonitor = nil
+        panel.delegate = nil
+        panel.contentView = nil
+        panel.close()
+        self.panel = nil
+        previousApp = nil
+        previousOwnWindow = nil
+        core.webSuggest.reset()
+        core.launcherUtilities.reset()
     }
 
     /// Skip the Pop to Root Search delay, for a close that means to reset as well as hide.
@@ -252,12 +371,20 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         commandEscapeTap.disable()
         guard isVisible, !core.isShowingDialog else { return }
         if core.privateVault.isAuthenticating { return }
+        if core.palette.mode == .privateVault, core.privateVault.launcherSelection.share.isPresented { return }
+        if core.palette.mode == .fileSearch, core.fileSearch.batch.share.isPresented { return }
         if core.palette.menuOpen { return }
         if quickLook.isVisible {
             quickLook.noteKeyLost()
             return
         }
-        if core.extensionCoordinator.shown?.screen.hasForegroundInteraction == true {
+        if core.hasInitializedPrivateVaultViewer, core.privateVaultViewer.isOpen {
+            noteVaultViewerKeyLost()
+            return
+        }
+        if core.hasInitializedExtensionCoordinator,
+            core.extensionCoordinator.shown?.screen.hasForegroundInteraction == true
+        {
             panel?.level = .normal
             return
         }
@@ -534,10 +661,43 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
             return true
         }
         panel.onSpaceQuickLook = { [weak self] in
-            self?.core.fileSearchCoordinator.quickLookSelected() ?? false
+            guard let self else { return false }
+            switch self.core.palette.mode {
+            case .fileSearch:
+                return self.core.fileSearchCoordinator.quickLookSelected()
+            case .privateVault:
+                return PrivateVaultScreen.quickLookSelected(
+                    vault: self.core.privateVault, vm: self.core.palette,
+                    viewer: self.core.privateVaultViewer)
+            default:
+                return false
+            }
+        }
+        panel.onSpaceTimerShortcut = { [weak self] in
+            guard let self, self.core.palette.mode == .launcher else { return false }
+            guard !self.core.appIndex.hasVisibleAlias(self.core.palette.query, visibility: self.core.visibility),
+                let parsed = ParsedTimerCommand.parseSpaceShortcut(self.core.palette.query) else {
+                return false
+            }
+            let commandID: CommandID =
+                if case .startStopwatch = parsed { .startStopwatch } else { .toggleTimer }
+            let entry = CommandCatalog.makeEntry(commandID)
+            guard self.core.visibility.isItemVisible(entry) else { return false }
+            return self.core.timer.handleSpaceShortcut(
+                query: self.core.palette.query,
+                core: self.core)
         }
         self.panel = panel
         return panel
+    }
+
+    /// Reclaims key focus after Touch ID / LocalAuthentication returns to the unlocked vault.
+    func focusAfterVaultUnlock() {
+        guard isVisible, let panel else { return }
+        syncPaletteSize()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        core.palette.isBrowsingResults = true
     }
 
     /// Resize to the given state, top edge anchored; applied even while hidden.
@@ -558,7 +718,10 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         let presentation = core.paletteCoordinator.presentation
         renderingOutset = presentation.renderingOutset
         let frame: CGRect
-        if presentation == .expanded, core.palette.mode == .fileSearch {
+        let usesExpandedSplitPanel = presentation == .expanded
+            && (core.palette.mode == .fileSearch
+                || (core.palette.mode == .privateVault && core.privateVault.status.isUnlocked))
+        if usesExpandedSplitPanel {
             let visible = (panel.screen ?? targetScreen())?.visibleFrame
             let margin: CGFloat = 48
             let maxW = visible.map { max(metrics.size.panelWidth, $0.width - margin) }
@@ -625,6 +788,25 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         PalettePlacement.defaultAnchor(
             in: screen.visibleFrame, width: metrics.size.panelWidth,
             topMarginFraction: Theme.Size.paletteTopMarginFraction)
+    }
+
+    /// Keep the launcher alive while focus shifts between it and the floating Private Vault viewer.
+    private func noteVaultViewerKeyLost() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isVisible, !self.core.isShowingDialog else { return }
+            guard !self.core.privateVault.isAuthenticating else { return }
+            guard !self.core.palette.menuOpen else { return }
+            guard !self.core.privateVaultViewer.isOpening else { return }
+            if self.canRestoreVaultFocus, let closedAt = self.vaultViewerClosedAt, Date().timeIntervalSince(closedAt) < 0.35 {
+                NSApp.activate(ignoringOtherApps: true)
+                self.panel?.makeKeyAndOrderFront(nil)
+                return
+            }
+            guard !self.core.privateVaultViewer.isKeyWindow, self.panel?.isKeyWindow != true else {
+                return
+            }
+            self.core.paletteCoordinator.hidePalette(restoreFocus: false)
+        }
     }
 
     private var metrics: InterfaceMetrics { core.settings.interfaceSize.metrics }

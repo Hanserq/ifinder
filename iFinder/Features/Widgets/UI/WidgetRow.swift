@@ -8,6 +8,7 @@ extension LauncherWidget {
 
     var symbol: String {
         switch self {
+        case .native(let tool): tool.symbol
         case .weather: "cloud.sun.fill"
         case .flightTracker: "airplane"
         case .agenda: "calendar"
@@ -25,6 +26,7 @@ extension LauncherWidget {
 
     var tint: IconTint {
         switch self {
+        case .native(let tool): tool.tint
         case .weather, .worldClocks: .cyan
         case .agenda: .red
         case .notes: .yellow
@@ -88,12 +90,40 @@ struct WidgetRow: View {
         let place = kinds.contains(.weather) ? widgets.settings.weatherPlace : nil
         let flight = kinds.contains(.flightTracker) ? widgets.flightNumber : nil
         let center = NSWorkspace.shared.notificationCenter
-        WidgetStrip(slots: slots) { slot in
+        HStack(spacing: 4) {
+            if widgets.layout.pageCount > 1 {
+                Button {
+                    widgets.turnPage(-1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Previous Page")
+                .help("Previous Page")
+            }
+            WidgetStrip(slots: slots) { slot in
             WidgetCard(
                 slot: slot, selected: selected == slot.kind, active: active, shape: shape(for: slot.kind)
             )
             .contentShape(Rectangle())
             .onRightClick { onActions(slot.kind) }
+            }
+            if widgets.layout.pageCount > 1 {
+                Button {
+                    widgets.turnPage(1)
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "chevron.right")
+                        Text(verbatim: "\(widgets.layout.pageIndex + 1)/\(widgets.layout.pageCount)")
+                            .font(.caption2.monospacedDigit())
+                    }.padding(.vertical, 5).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Next Page")
+                .help("Next Page")
+            }
         }
         .onScrollVisibilityChange(threshold: 0.05) { onScreen = $0 }
         .onReceive(center.publisher(for: NSWorkspace.willSleepNotification)) { _ in asleep = true }
@@ -173,9 +203,17 @@ private struct WidgetCard: View {
         }
         .armedHover($hover)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(widgets.title(for: kind))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityAction(named: Text(widgets.primaryTitle(kind))) { widgets.activate(kind) }
+        .modifier(WidgetCardAccessibility(
+            ownsLabel: !isActiveNativeCard,
+            label: widgets.title(for: kind),
+            actionTitle: widgets.primaryTitle(kind),
+            selected: selected,
+            activate: { widgets.activate(kind) }))
+    }
+
+    private var isActiveNativeCard: Bool {
+        if case .native = kind, widgets.setup(for: kind) == nil { return true }
+        return false
     }
 
     @ViewBuilder
@@ -184,6 +222,7 @@ private struct WidgetCard: View {
             WidgetPlaceholder(kind: kind, status: setup.status)
         } else {
             switch kind {
+            case .native(let tool): NativeWidgetCard(tool: tool, active: active, span: slot.span)
             case .extensionCommand(let id):
                 if let session = widgets.extensionWidget(id) {
                     ExtensionWidgetCard(kind: kind, session: session, active: active)
@@ -200,6 +239,26 @@ private struct WidgetCard: View {
                 WidgetGraph(kind: kind, points: widgets.history.points, span: slot.span)
                     .contentShape(Rectangle()).onTapGesture { widgets.activate(kind) }
             }
+        }
+    }
+}
+
+private struct WidgetCardAccessibility: ViewModifier {
+    let ownsLabel: Bool
+    let label: String
+    let actionTitle: String
+    let selected: Bool
+    let activate: () -> Void
+
+    func body(content: Content) -> some View {
+        if ownsLabel {
+            content
+                .accessibilityLabel(label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityAction(named: Text(actionTitle), activate)
+        } else {
+            content
+                .accessibilityAddTraits(selected ? .isSelected : [])
         }
     }
 }

@@ -257,6 +257,7 @@ final class SettingsEditorPresenter: NSObject {
             self?.dismiss(id: request.id)
         }
         let root = request.content
+            .settingsPaneEnvironment(core: core, tab: navigation.tab)
             .settingsEnvironment(core: core, navigation: navigation, editorPresenter: self)
             .environment(\.settingsEditorDismiss, dismiss)
         let hosting = NSHostingView(rootView: AnyView(root))
@@ -397,41 +398,63 @@ extension View {
             .environment(
                 \.shortcutDeepLink,
                 ShortcutDeepLink(
-                    url: { [launcher = core.launcherCoordinator] in launcher.deepLink(for: $0) },
-                    copy: { [links = core.deepLinkCoordinator] in links.copy($0) })
+                    url: { action in
+                        action.entryID.flatMap { DeepLink.url(forEntryID: $0, scheme: AppURLScheme.current) }
+                    },
+                    copy: { [unowned core] in core.deepLinkCoordinator.copy($0) })
             )
             .environment(navigation)
             .environment(core)
             .environment(core.mainApp)
             .environment(core.settings)
-            .environment(core.dictationCoordinator)
-            .environment(core.appIndex)
             .environment(core.hotKeys)
             .environment(core.visibility)
             .environment(core.aliases)
-            .environment(core.fallbacks)
-            .environment(core.customCommands)
-            .environment(core.customCommandCoordinator)
-            .environment(core.snippetsStore)
-            .environment(core.snippetCoordinator)
-            .environment(core.quicklinks)
-            .environment(core.quicklinkCoordinator)
-            .environment(core.windowLayouts)
-            .environment(core.rooms)
-            .environment(core.roomCoordinator)
-            .environment(core.customWindowSizes)
-            .environment(core.customWindowSizeCoordinator)
-            .environment(core.extensionCoordinator)
-            .environment(core.calendarStore)
-            .environment(core.aiSettings)
-            .environment(core.mcpSettings)
-            .environment(core.quickActionSettings)
-            .environment(core.customQuickActions)
-            .environment(core.chatPresets)
-            .environment(core.aiChatCoordinator)
-            .environment(core.chatGPTSubscription)
-            .environment(core.installedAI)
             .scrollContentBackground(.hidden)
             .motionScope()
     }
+
+    /// Also used by independently hosted editor panels, whose parent environment is not inherited.
+    @ViewBuilder
+    func settingsPaneEnvironment(core: AppCore, tab: SettingsTab) -> some View {
+        switch tab {
+        case .applications, .systemSettings, .systemActions, .appleShortcuts, .clipboard:
+            environment(core.appIndex)
+        case .dictation:
+            environment(core.dictationCoordinator)
+        case .fallbacks:
+            environment(core.fallbacks)
+        case .commands:
+            environment(core.customCommands).environment(core.customCommandCoordinator).environment(core.appIndex)
+        case .snippets:
+            environment(core.snippetsStore).environment(core.snippetCoordinator)
+                .onChange(of: core.settings.snippetsEnabled) { core.settingsSession?.refreshSnippets() }
+                .onChange(of: core.settings.snippetsFolder) { core.settingsSession?.refreshSnippets() }
+        case .quicklinks:
+            environment(core.quicklinks).environment(core.quicklinkCoordinator).environment(core.appIndex)
+        case .windowManagement:
+            environment(core.appIndex).environment(core.quicklinks)
+                .environment(core.windowLayouts).environment(core.rooms)
+                .environment(core.roomCoordinator).environment(core.customWindowSizes)
+                .environment(core.customWindowSizeCoordinator)
+        case .widgets, .extensions:
+            environment(core.extensionCoordinator)
+        case .calendar:
+            environment(core.calendarStore)
+                .onChange(of: core.settings.calendarEnabled) { core.calendarStore.applyEnabled() }
+        case .ai:
+            environment(core.aiSettings).environment(core.mcpSettings)
+                .environment(core.chatPresets).environment(core.aiChatCoordinator)
+                .environment(core.chatGPTSubscription).environment(core.installedAI)
+                .onChange(of: core.settings.aiEnabled) { core.chatPresets.load() }
+        case .quickActions:
+            environment(core.aiSettings).environment(core.quickActionSettings)
+                .environment(core.customQuickActions)
+                .environment(core.chatGPTSubscription).environment(core.installedAI)
+        case .general, .iCloudSync, .fileSearch, .privateVault, .notes, .navigation,
+            .emoji, .permissions, .backup, .about:
+            self
+        }
+    }
+
 }

@@ -30,7 +30,13 @@ enum Paster {
     static func pastePlainText(
         _ item: ClipboardItem, store: ClipboardStore, into target: InjectionTarget?
     ) -> Bool {
-        guard let text = item.plainText else { return false }
+        let text: String?
+        switch item.kind {
+        case .text: text = store.resolvedText(for: item)
+        case .file: text = item.filePath
+        case .image: text = nil
+        }
+        guard let text else { return false }
         pasteString(text, into: target)
         store.promote(item)
         return true
@@ -131,7 +137,7 @@ enum Paster {
     ) -> Bool {
         switch item.kind {
         case .text:
-            guard let text = item.text else { return false }
+            guard let text = store.resolvedText(for: item) else { return false }
             pb.clearContents()
             pb.declareTypes([.string, ClipboardManager.internalType], owner: nil)
             pb.setString(text, forType: .string)

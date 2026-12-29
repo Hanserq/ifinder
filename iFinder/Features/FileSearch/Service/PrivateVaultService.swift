@@ -132,6 +132,14 @@ final class PrivateVaultService {
     struct MetaHeader: Codable, Equatable, Sendable {
         let version: Int
         let wrappedKeyByRecovery: PrivateVaultCrypto.WrappedKeyRecord
+        /// Optional AES-GCM verifier sealed under the master key so even an empty catalog
+        /// detects a Keychain-vs-header key mismatch before unlocking.
+        var keyVerifier: Data? = nil
+    }
+
+    enum PreviewOwner: Equatable, Sendable {
+        case launcher
+        case settings
     }
 
     struct Status: Codable, Equatable, Sendable {
@@ -145,6 +153,8 @@ final class PrivateVaultService {
         var migrationProgress: String?
         var lastError: String?
         var vaultDirectoryPath = ""
+        var batchProgress: VaultBatchProgress?
+        var itemsRevision: UInt64 = 0
         var items: [Item] = []
     }
 
@@ -192,13 +202,42 @@ final class PrivateVaultService {
         case trash
     }
 
+    let launcherSelection = FileBatchSelection<String>()
     private(set) var status = Status()
     private(set) var isAuthenticating = false
     /// Invoked after an item or folder moves into the vault so search indexes & recents purge it.
     @ObservationIgnored var onItemVaulted: ((_ originalPath: String, _ isDirectory: Bool) -> Void)?
     /// Opens an in-app viewer window for decrypted items (wired in main app; nil in pure tests).
     @ObservationIgnored var onOpenViewer: ((_ key: String, _ title: String, _ fileName: String, _ media: ViewerPayload) -> Void)?
-    /// Invoked whenever the vault locks so any open viewer window closes immediately.
+    /// A transient Quick Look closes with its originating view. Explicit Open may outlive it.
+    @ObservationIgnored var onDismissPreview: (() -> Void)?
+    private struct ThumbnailKey: Hashable {
+        let generation: UInt64
+        let revision: UInt64
+        let vaultKind: VaultKind
+        let itemID: String
+        let entryID: String?
+        let maxPixel: Int
+    }
+
+    private struct ThumbnailWaiter {
+        let id: UUID
+        let bytes: Int64
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    @ObservationIgnored private var previewState: (itemID: String, owner: PreviewOwner)?
+    @ObservationIgnored private var previewGeneration: UInt64 = 0
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+    @ObservationIgnored private var openGeneration: UInt64 = 0
+    @ObservationIgnored private var openTaskOwner: PreviewOwner?
+    @ObservationIgnored private var activeThumbnailCount = 0
+    @ObservationIgnored private var activeThumbnailBytes: Int64 = 0
+    @ObservationIgnored private var thumbnailWaiters: [ThumbnailWaiter] = []
+    @ObservationIgnored private var inFlightThumbnails: [ThumbnailKey: (id: UUID, task: Task<CGImage?, Never>)] = [:]
+    /// Internal test seam invoked inside the detached thumbnail decode task before reading media.
+    @ObservationIgnored var beforeThumbnailDecode: (@Sendable () async -> Void)?
+    /// Full lock also closes standalone playback and clears the scanner.
     @ObservationIgnored var onLocked: (() -> Void)?
 
     enum ViewerPayload {
@@ -215,9 +254,12 @@ final class PrivateVaultService {
     @ObservationIgnored private let metaURL: URL
     @ObservationIgnored private let encryptedManifestURL: URL
     @ObservationIgnored private let legacyManifestURL: URL
-    @ObservationIgnored private let keyBackend: any KeyBackend
+    @ObservationIgnored private let keyBackend: (any KeyBackend)?
     @ObservationIgnored private var masterKey: SymmetricKey?
     @ObservationIgnored private var catalogData: Data?
+    @ObservationIgnored private var shareID: UUID?
+    @ObservationIgnored private var shareStages: [PrivateVaultStorage.RestoreStage] = []
+    @ObservationIgnored private var shareTask: Task<PrivateVaultStorage.RestoreStage, Error>?
     @ObservationIgnored private var restorations: Set<String> = []
     @ObservationIgnored private var restoreTasks: [String: Task<PrivateVaultStorage.RestoreStage, Error>] = [:]
     @ObservationIgnored private var thumbnailTasks: [UUID: Task<CGImage?, Never>] = [:]
@@ -229,8 +271,15 @@ final class PrivateVaultService {
     @ObservationIgnored private var unlockedByLauncher = false
     /// Internal test seam invoked between exclusive restore publication and catalog commit.
     @ObservationIgnored var beforeRestoreCatalogCommit: (() throws -> Void)?
+    @ObservationIgnored var synchronizeCatalog: (Int32) -> Int32 = { Darwin.fsync($0) }
 
+    private static let logger = Logger(subsystem: "local.hanser.ifinder", category: "PrivateVault")
+    private static let syncOpenDecryptThreshold: Int64 = 256 * 1024
     private static let manifestAAD = Data("ifinder-vault-manifest-v2".utf8)
+    private static let metaVerifierAAD = Data("ifinder-vault-meta-v2".utf8)
+    private static let metaVerifierPlaintext = Data("ifinder-vault-key-verifier-v2".utf8)
+    private static let maxConcurrentThumbnails = 2
+    private static let maxInFlightThumbnailBytes: Int64 = 40 * 1024 * 1024
     nonisolated private static let imageExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "tiff", "tif", "bmp"
     ]
@@ -242,18 +291,24 @@ final class PrivateVaultService {
     ]
 
     init(
-        vaultDirectory: URL = AppPaths.applicationSupport()
-            .appending(path: "PrivateVault", directoryHint: .isDirectory),
+        vaultDirectory: URL? = nil,
         keyBackend: (any KeyBackend)? = nil,
-        observeSleep: Bool = true
+        observeSleep: Bool = true,
+        isProxy: Bool = false
     ) {
+        // The Settings process renders the main process's status. Even resolving AppPaths
+        // creates directories, so a proxy must not resolve the live vault or install a key backend.
+        let vaultDirectory = vaultDirectory ?? (isProxy
+            ? URL(filePath: "/dev/null", directoryHint: .notDirectory)
+            : AppPaths.applicationSupport().appending(path: "PrivateVault", directoryHint: .isDirectory))
         self.vaultDirectory = vaultDirectory
         self.blobsDirectory = vaultDirectory.appending(path: "blobs", directoryHint: .isDirectory)
         self.tempDirectory = vaultDirectory.appending(path: ".tmp", directoryHint: .isDirectory)
         self.metaURL = vaultDirectory.appending(path: "vault.meta.json", directoryHint: .notDirectory)
         self.encryptedManifestURL = vaultDirectory.appending(path: "manifest.vault", directoryHint: .notDirectory)
         self.legacyManifestURL = vaultDirectory.appending(path: "manifest.json", directoryHint: .notDirectory)
-        self.keyBackend = keyBackend ?? LiveKeyBackend()
+        self.keyBackend = isProxy ? nil : (keyBackend ?? LiveKeyBackend())
+        guard !isProxy else { return }
         prepareDirectoriesAndWipeTemp()
         refreshLockedSummary()
         if observeSleep {
@@ -274,7 +329,7 @@ final class PrivateVaultService {
             if fromLauncher { unlockedByLauncher = true }
             return true
         }
-        guard !isAuthenticating else { return false }
+        guard let keyBackend, !isAuthenticating else { return false }
         let generation = lockGeneration
         isAuthenticating = true
         defer { isAuthenticating = false }
@@ -289,13 +344,18 @@ final class PrivateVaultService {
     }
 
     func unlockWithRecoveryCode(_ code: String, fromLauncher: Bool = false) -> Bool {
-        guard let meta = loadMetaHeader() else {
-            status.lastError = "No encrypted vault metadata found."
-            return false
-        }
+        guard let keyBackend, !isAuthenticating, !status.isUnlocked else { return false }
         do {
+            let directory = try acquireVaultLock()
+            defer { Darwin.close(directory) }
+            guard let meta = loadMetaHeader(), meta.version == 2 else {
+                throw PrivateVaultStorage.Failure.catalog
+            }
             let recovered = try PrivateVaultCrypto.unwrapMasterKey(
                 from: meta.wrappedKeyByRecovery, recoveryCode: code)
+            if let verifier = meta.keyVerifier, !verifyKey(recovered, verifier: verifier) {
+                throw PrivateVaultStorage.Failure.catalog
+            }
             guard try finishUnlock(using: recovered, fromLauncher: fromLauncher) else { return false }
             do {
                 try keyBackend.saveMasterKey(recovered)
@@ -314,18 +374,35 @@ final class PrivateVaultService {
     }
 
     func lock(closingViewer: Bool = true) {
+        performLock(closingViewer: closingViewer, dismissingOwner: nil)
+    }
+
+    func lockFromLauncher() {
+        guard unlockedByLauncher else { return }
+        performLock(closingViewer: false, dismissingOwner: .launcher)
+    }
+
+    private func performLock(closingViewer: Bool, dismissingOwner: PreviewOwner?) {
+        guard keyBackend != nil else { return }
         lockGeneration &+= 1
+        launcherSelection.cancel()
+        clearShare()
+        status.batchProgress = nil
         migrationTask?.cancel()
         migrationTask = nil
         unlockedByLauncher = false
         masterKey = nil
         catalogData = nil
+        openGeneration &+= 1
+        openTask?.cancel()
+        openTask = nil
+        openTaskOwner = nil
         for task in restoreTasks.values { task.cancel() }
-        for task in thumbnailTasks.values { task.cancel() }
-        thumbnailTasks.removeAll()
+        invalidatePreviews(dismiss: true, owner: dismissingOwner)
         allItems = []
         status.isUnlocked = false
         status.vaultDirectoryPath = ""
+        status.itemsRevision &+= 1
         status.items = []
         status.hiddenVaultRevealed = false
         status.viewingHiddenVault = false
@@ -341,11 +418,6 @@ final class PrivateVaultService {
         refreshLockedSummary()
     }
 
-    func lockFromLauncher() {
-        guard unlockedByLauncher else { return }
-        lock(closingViewer: false)
-    }
-
     // MARK: - Two-Vault Navigation (`standard` & `hidden`)
 
     func revealHiddenVault() {
@@ -354,18 +426,21 @@ final class PrivateVaultService {
     }
 
     func enterHiddenVault() {
-        guard status.isUnlocked, status.hiddenVaultRevealed else { return }
+        guard status.isUnlocked, status.hiddenVaultRevealed, !status.viewingHiddenVault else { return }
+        invalidatePreviews()
         status.viewingHiddenVault = true
         publishVisibleItems()
     }
 
     func exitHiddenVault() {
-        guard status.isUnlocked else { return }
+        guard status.isUnlocked, status.viewingHiddenVault else { return }
+        invalidatePreviews()
         status.viewingHiddenVault = false
         publishVisibleItems()
     }
 
     func hideHiddenVault() {
+        if status.viewingHiddenVault { invalidatePreviews() }
         status.viewingHiddenVault = false
         status.hiddenVaultRevealed = false
         publishVisibleItems()
@@ -373,7 +448,8 @@ final class PrivateVaultService {
 
     @discardableResult
     func moveItemToVaultKind(id: String, target: VaultKind) -> Bool {
-        guard status.isUnlocked, let index = allItems.firstIndex(where: { $0.id == id && $0.isEncrypted }) else { return false }
+        guard status.isUnlocked, status.items.contains(where: { $0.id == id }),
+            let index = allItems.firstIndex(where: { $0.id == id && $0.isEncrypted }) else { return false }
         do {
             var updated = allItems
             updated[index] = updated[index].withVaultKind(target)
@@ -489,9 +565,23 @@ final class PrivateVaultService {
             onItemVaulted?(prepared.snapshot.source.path, prepared.item.isDirectory)
             return true
         } catch {
-            status.lastError =
-                "Saved an encrypted copy. Removing the original did not finish, so the original (or part of it) may still be visible—check it before retrying. "
-                + PrivateVaultStorage.errorMessage(for: error)
+            if let partial = error as? PrivateVaultStorage.PartialRemovalError {
+                for removedPath in partial.removedFilePaths {
+                    onItemVaulted?(removedPath, false)
+                }
+                for removedDir in partial.removedDirectoryPaths {
+                    onItemVaulted?(removedDir, true)
+                }
+                let removedCount = partial.removedFilePaths.count + partial.removedDirectoryPaths.count
+                let survivingCount = partial.survivingFileCount + partial.survivingDirectoryCount
+                status.lastError =
+                    "Saved an encrypted copy. Removing the original did not finish (\(removedCount) removed, \(survivingCount) remaining), so the remaining items may still be visible—check the original before retrying. "
+                    + PrivateVaultStorage.errorMessage(for: partial.underlying)
+            } else {
+                status.lastError =
+                    "Saved an encrypted copy. Removing the original did not finish, so the original (or part of it) may still be visible—check it before retrying. "
+                    + PrivateVaultStorage.errorMessage(for: error)
+            }
             return false
         }
     }
@@ -508,7 +598,7 @@ final class PrivateVaultService {
 
     private func performRestore(id: String, destinationParent: URL?, allowUnverifiedParent: Bool) -> Bool {
         guard status.isUnlocked, let key = masterKey,
-            let item = allItems.first(where: { $0.id == id && $0.isEncrypted }),
+            let item = status.items.first(where: { $0.id == id && $0.isEncrypted }),
             restorations.insert(id).inserted else { return false }
         defer { restorations.remove(id) }
         do {
@@ -540,10 +630,11 @@ final class PrivateVaultService {
         id: String, destinationParent: URL?, allowUnverifiedParent: Bool
     ) async -> Bool {
         guard status.isUnlocked, let key = masterKey,
-            let item = allItems.first(where: { $0.id == id && $0.isEncrypted }),
+            let item = status.items.first(where: { $0.id == id && $0.isEncrypted }),
             restorations.insert(id).inserted else { return false }
         defer { restorations.remove(id) }
         let ticket = lockGeneration
+        let revision = status.itemsRevision
         do {
             try checkCurrentCatalog()
             let vault = vaultDirectory
@@ -560,7 +651,8 @@ final class PrivateVaultService {
             } onCancel: {
                 task.cancel()
             }
-            guard ticket == lockGeneration, status.isUnlocked else { return false }
+            guard ticket == lockGeneration, status.isUnlocked, status.itemsRevision == revision,
+                status.items.contains(item) else { return false }
             return try finishRestore(
                 item: item, stage: stage,
                 destinationParent: destinationParent, allowUnverifiedParent: allowUnverifiedParent)
@@ -578,35 +670,44 @@ final class PrivateVaultService {
         item: Item, stage: PrivateVaultStorage.RestoreStage,
         destinationParent: URL?, allowUnverifiedParent: Bool
     ) throws -> Bool {
-        let directory = Darwin.open(vaultDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { throw PrivateVaultStorage.mapPOSIX(errno) }
+        let directory = try acquireVaultLock()
         defer { Darwin.close(directory) }
-        guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw PrivateVaultStorage.Failure.stale }
-        defer { flock(directory, LOCK_UN) }
         try checkCurrentCatalog()
         guard allItems.contains(item) else { throw PrivateVaultStorage.Failure.stale }
         try Task.checkCancellation()
         let destination = try PrivateVaultStorage.publishRestore(
             stage, item: item, vault: vaultDirectory,
             destinationParent: destinationParent, allowUnverifiedParent: allowUnverifiedParent)
-        let stageCleaned: Bool
         do {
-            try stage.cleanup()
-            stageCleaned = true
-        } catch {
-            stageCleaned = false
-        }
-        do {
+            try PrivateVaultStorage.synchronizeDirectory(destination.deletingLastPathComponent())
+            let stageCleaned: Bool
+            do {
+                try stage.cleanup()
+                stageCleaned = true
+            } catch {
+                stageCleaned = false
+            }
             try beforeRestoreCatalogCommit?()
             // Keep the encrypted blobs through publication of both the restored file and catalog.
             try commitLocked(allItems.filter { $0.id != item.id }, vaultFD: directory)
-            removeBlobs(for: item)
+            let blobFailures = removeBlobs(for: item)
             if destinationParent == nil && !item.hasOriginalParentIdentity {
-                status.lastError =
+                var message =
                     "Restored older vault item to \(destination.path). Its original folder identity wasn’t recorded, so verify the destination."
+                if blobFailures > 0 {
+                    message += " Some encrypted vault blob files could not be removed from disk."
+                }
+                status.lastError = message
             } else if !stageCleaned && status.lastError == nil {
-                status.lastError =
+                var message =
                     "Restored to \(destination.path), but temporary restore files could not be cleaned up yet. They will be cleared on the next unlock."
+                if blobFailures > 0 {
+                    message += " Some encrypted vault blob files could not be removed from disk."
+                }
+                status.lastError = message
+            } else if blobFailures > 0 && status.lastError == nil {
+                status.lastError =
+                    "Restored to \(destination.path), but some encrypted vault blob files could not be removed from disk."
             }
             return true
         } catch {
@@ -620,11 +721,13 @@ final class PrivateVaultService {
     @discardableResult
     func delete(id: String) -> Bool {
         guard status.isUnlocked, !restorations.contains(id),
-            let item = allItems.first(where: { $0.id == id && $0.isEncrypted })
+            let item = status.items.first(where: { $0.id == id && $0.isEncrypted })
         else { return false }
         do {
             try commit(allItems.filter { $0.id != id })
-            removeBlobs(for: item)
+            if removeBlobs(for: item) > 0 {
+                status.lastError = "Removed from vault catalog, but some encrypted vault blob files could not be removed from disk."
+            }
             return true
         } catch {
             status.lastError = PrivateVaultStorage.errorMessage(for: error)
@@ -634,25 +737,56 @@ final class PrivateVaultService {
 
     // MARK: - In-App Viewing & Thumbnails (no Finder / no QuickLook daemon cache)
 
-    func open(id: String, entryID: String? = nil) {
+    private struct OpenTarget: Sendable {
+        let itemID: String
+        let viewerKey: String
+        let resolvedName: String
+        let sourceURL: URL
+        let length: Int64
+        let expectedSHA256: String?
+        let isEncrypted: Bool
+        let ext: String
+        let key: SymmetricKey
+    }
+
+    private func resolveOpenTarget(id: String, entryID: String?) -> OpenTarget? {
         guard status.isUnlocked, let key = masterKey,
-            let item = allItems.first(where: { $0.id == id })
-        else { return }
-        if item.isDirectory && entryID == nil { return } // Folders browse strictly inside iFinder UI.
+            let item = status.items.first(where: { $0.id == id })
+        else { return nil }
+        if item.isDirectory && entryID == nil { return nil } // Folders browse strictly inside iFinder UI.
 
         let resolvedName: String
         let sourceBlobURL: URL
         let length: Int64
+        let expectedSHA256: String?
         let isEncryptedItem = item.isEncrypted
         if let entryID {
-            guard let entry = item.entries.first(where: { $0.id == entryID }) else { return }
+            guard let entry = item.entries.first(where: { $0.id == entryID }) else { return nil }
+            if isEncryptedItem {
+                guard PrivateVaultStorage.validComponent(entry.blobID) else {
+                    status.lastError = PrivateVaultStorage.errorMessage(for: PrivateVaultStorage.Failure.catalog)
+                    return nil
+                }
+            } else {
+                guard PrivateVaultStorage.validComponent(item.storedFileName),
+                    PrivateVaultStorage.validRelativePath(entry.relativePath) else {
+                    status.lastError = PrivateVaultStorage.errorMessage(for: PrivateVaultStorage.Failure.catalog)
+                    return nil
+                }
+            }
             length = entry.byteSize
+            expectedSHA256 = entry.sha256Hex
             resolvedName = entry.fileName
             sourceBlobURL = isEncryptedItem
                 ? blobURL(for: entry.blobID)
                 : vaultDirectory.appending(path: item.storedFileName).appending(path: entry.relativePath)
         } else {
+            guard PrivateVaultStorage.validComponent(item.storedFileName) else {
+                status.lastError = PrivateVaultStorage.errorMessage(for: PrivateVaultStorage.Failure.catalog)
+                return nil
+            }
             length = item.byteSize
+            expectedSHA256 = item.sha256Hex
             resolvedName = item.originalName
             sourceBlobURL = isEncryptedItem
                 ? blobURL(for: item.storedFileName)
@@ -661,110 +795,433 @@ final class PrivateVaultService {
 
         let ext = (resolvedName as NSString).pathExtension.lowercased()
         let viewerKey = "\(id)|\(entryID ?? "")"
-        do {
-            let payload: ViewerPayload
-            if !isEncryptedItem {
-                // Never hand a legacy plaintext URL to a player during migration.
-                payload = .unsupported
-            } else if Self.imageExtensions.contains(ext) || ext == "pdf" {
-                let data = try PrivateVaultCrypto.decryptToData(from: sourceBlobURL, using: key)
-                payload = ext == "pdf" ? .pdfData(data) : .imageData(data)
-            } else if Self.textExtensions.contains(ext) {
-                let data = try PrivateVaultCrypto.decryptToData(
-                    from: sourceBlobURL, using: key, maxBytes: 8 * 1024 * 1024)
-                payload = .textContent(String(decoding: data, as: UTF8.self))
-            } else if Self.videoExtensions.contains(ext),
-                let movie = PrivateVaultMovie(source: sourceBlobURL, ext: ext, length: length, key: key) {
-                activeMovies.add(movie)
-                payload = .video(movie)
-            } else {
-                payload = .unsupported
-            }
-            onOpenViewer?(viewerKey, resolvedName, resolvedName, payload)
-        } catch {
-            status.lastError = "Couldn’t decrypt item for viewing: \(PrivateVaultStorage.errorMessage(for: error))"
+        return OpenTarget(
+            itemID: item.id, viewerKey: viewerKey, resolvedName: resolvedName,
+            sourceURL: sourceBlobURL, length: length, expectedSHA256: expectedSHA256,
+            isEncrypted: isEncryptedItem, ext: ext, key: key)
+    }
+
+    nonisolated private static func decryptVerifiedData(
+        from sourceURL: URL,
+        using key: SymmetricKey,
+        expectedByteSize: Int64,
+        expectedSHA256: String?,
+        maxBytes: Int64
+    ) throws -> Data {
+        guard expectedByteSize >= 0, expectedByteSize <= maxBytes else {
+            throw PrivateVaultCrypto.CryptoError.corruptChunk
         }
+        let data = try PrivateVaultCrypto.decryptToData(
+            from: sourceURL, using: key, maxBytes: maxBytes)
+        guard Int64(data.count) == expectedByteSize else {
+            throw PrivateVaultCrypto.CryptoError.verificationFailed
+        }
+        if let expectedSHA256 {
+            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard actual == expectedSHA256 else {
+                throw PrivateVaultCrypto.CryptoError.verificationFailed
+            }
+        }
+        return data
+    }
+
+    nonisolated private static func decryptOpenData(for target: OpenTarget) throws -> Data {
+        let maxBytes: Int64 = (Self.imageExtensions.contains(target.ext) || target.ext == "pdf")
+            ? 64 * 1024 * 1024
+            : 8 * 1024 * 1024
+        return try decryptVerifiedData(
+            from: target.sourceURL, using: target.key,
+            expectedByteSize: target.length, expectedSHA256: target.expectedSHA256,
+            maxBytes: maxBytes)
+    }
+
+    private static func openPayload(from data: Data, ext: String) -> ViewerPayload {
+        if Self.imageExtensions.contains(ext) { return .imageData(data) }
+        if ext == "pdf" { return .pdfData(data) }
+        return .textContent(String(decoding: data, as: UTF8.self))
+    }
+
+    private static func needsMemoryDecrypt(_ target: OpenTarget) -> Bool {
+        target.isEncrypted && (
+            imageExtensions.contains(target.ext)
+                || target.ext == "pdf"
+                || textExtensions.contains(target.ext))
+    }
+
+    private func deliverOpenPayload(_ payload: ViewerPayload, for target: OpenTarget, preview: Bool, owner: PreviewOwner) {
+        previewState = preview ? (target.itemID, owner) : nil
+        onOpenViewer?(target.viewerKey, target.resolvedName, target.resolvedName, payload)
+    }
+
+    private func handleOpenError(_ error: Error, preview: Bool) {
+        if preview, previewState != nil {
+            previewState = nil
+            onDismissPreview?()
+        }
+        status.lastError = "Couldn’t decrypt item for viewing: \(PrivateVaultStorage.errorMessage(for: error))"
+    }
+
+    private func openImmediate(_ target: OpenTarget, preview: Bool, owner: PreviewOwner) {
+        if !target.isEncrypted {
+            // Never hand a legacy plaintext URL to a player during migration.
+            deliverOpenPayload(.unsupported, for: target, preview: preview, owner: owner)
+        } else if Self.videoExtensions.contains(target.ext),
+            let movie = PrivateVaultMovie(
+                source: target.sourceURL, ext: target.ext, length: target.length, key: target.key)
+        {
+            activeMovies.add(movie)
+            deliverOpenPayload(.video(movie), for: target, preview: preview, owner: owner)
+        } else {
+            deliverOpenPayload(.unsupported, for: target, preview: preview, owner: owner)
+        }
+    }
+
+    private func finishAsyncOpen(
+        _ target: OpenTarget, preview: Bool, owner: PreviewOwner,
+        lockTicket: UInt64, revision: UInt64, openTicket: UInt64, previewTicket: UInt64
+    ) async -> Bool {
+        let worker = Task.detached(priority: .userInitiated) {
+            try Self.decryptOpenData(for: target)
+        }
+        do {
+            let data = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, lockTicket == lockGeneration, status.isUnlocked,
+                status.itemsRevision == revision, openTicket == openGeneration,
+                previewTicket == previewGeneration,
+                status.items.contains(where: { $0.id == target.itemID })
+            else { return false }
+            deliverOpenPayload(
+                Self.openPayload(from: data, ext: target.ext),
+                for: target, preview: preview, owner: owner)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard !Task.isCancelled, lockTicket == lockGeneration, status.isUnlocked,
+                status.itemsRevision == revision, openTicket == openGeneration,
+                previewTicket == previewGeneration
+            else { return false }
+            handleOpenError(error, preview: preview)
+            return false
+        }
+    }
+
+    func open(id: String, entryID: String? = nil, preview: Bool = false, owner: PreviewOwner = .launcher) {
+        openGeneration &+= 1
+        openTask?.cancel()
+        openTask = nil
+        openTaskOwner = nil
+        guard let target = resolveOpenTarget(id: id, entryID: entryID) else { return }
+
+        guard Self.needsMemoryDecrypt(target) else {
+            openImmediate(target, preview: preview, owner: owner)
+            return
+        }
+
+        if target.length <= Self.syncOpenDecryptThreshold {
+            do {
+                let data = try Self.decryptOpenData(for: target)
+                deliverOpenPayload(
+                    Self.openPayload(from: data, ext: target.ext),
+                    for: target, preview: preview, owner: owner)
+            } catch {
+                handleOpenError(error, preview: preview)
+            }
+            return
+        }
+
+        let lockTicket = lockGeneration
+        let revision = status.itemsRevision
+        let openTicket = openGeneration
+        let previewTicket = previewGeneration
+        openTaskOwner = preview ? owner : nil
+        openTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.openGeneration == openTicket {
+                    self.openTask = nil
+                    self.openTaskOwner = nil
+                }
+            }
+            _ = await self.finishAsyncOpen(
+                target, preview: preview, owner: owner,
+                lockTicket: lockTicket, revision: revision,
+                openTicket: openTicket, previewTicket: previewTicket)
+        }
+    }
+
+    @discardableResult
+    func openAsync(id: String, entryID: String? = nil, preview: Bool = false, owner: PreviewOwner = .launcher) async -> Bool {
+        openGeneration &+= 1
+        openTask?.cancel()
+        openTask = nil
+        openTaskOwner = nil
+        guard let target = resolveOpenTarget(id: id, entryID: entryID) else { return false }
+
+        guard Self.needsMemoryDecrypt(target) else {
+            openImmediate(target, preview: preview, owner: owner)
+            return true
+        }
+
+        let lockTicket = lockGeneration
+        let revision = status.itemsRevision
+        let openTicket = openGeneration
+        let previewTicket = previewGeneration
+        openTaskOwner = preview ? owner : nil
+        defer {
+            if openGeneration == openTicket {
+                openTaskOwner = nil
+            }
+        }
+        return await finishAsyncOpen(
+            target, preview: preview, owner: owner,
+            lockTicket: lockTicket, revision: revision,
+            openTicket: openTicket, previewTicket: previewTicket)
+    }
+
+    func ownsPreview(_ owner: PreviewOwner) -> Bool {
+        previewState?.owner == owner
+    }
+
+    private func invalidatePreviews(dismiss: Bool = true, owner: PreviewOwner? = nil) {
+        previewGeneration &+= 1
+        if owner == nil || openTaskOwner == owner {
+            openGeneration &+= 1
+            openTask?.cancel()
+            openTask = nil
+            openTaskOwner = nil
+        }
+        for entry in inFlightThumbnails.values { entry.task.cancel() }
+        for task in thumbnailTasks.values { task.cancel() }
+        let waiters = thumbnailWaiters
+        thumbnailWaiters.removeAll()
+        for waiter in waiters { waiter.continuation.resume(returning: false) }
+        if let previewState, owner == nil || previewState.owner == owner {
+            self.previewState = nil
+            if dismiss { onDismissPreview?() }
+        }
+    }
+
+    /// Scanner review shares the Vault's two decode slots. Validate after waiting for a
+    /// slot and again after decoding so a replacement at the same path cannot be shown.
+    func reviewThumbnail(_ candidate: NSFWContentScanner.Candidate) async -> NSImage? {
+        let revision = status.itemsRevision
+        let bytes = candidate.isVideo ? Int64(PrivateVaultCrypto.chunkSize) : candidate.byteSize
+        guard status.isUnlocked, await acquireThumbnailBudget(bytes: bytes) else { return nil }
+        defer { releaseThumbnailBudget(bytes: bytes) }
+        guard !Task.isCancelled, status.isUnlocked, revision == status.itemsRevision,
+            candidate.isCurrent else { return nil }
+        let image = await NSFWContentScanner.makeReviewThumbnail(
+            path: candidate.path, isVideo: candidate.isVideo, timestampMS: candidate.timestampMS)
+        guard !Task.isCancelled, status.isUnlocked, revision == status.itemsRevision,
+            candidate.isCurrent else { return nil }
+        return image
+    }
+
+    private func canStartThumbnail(bytes: Int64) -> Bool {
+        activeThumbnailCount < Self.maxConcurrentThumbnails
+            && activeThumbnailBytes + bytes <= Self.maxInFlightThumbnailBytes
+    }
+
+    /// Limit concurrent source buffers, total in-flight bytes, and AVFoundation decoders across both windows.
+    /// Queue only an identifier, byte reservation, and continuation—never a master key or decrypted bytes.
+    private func acquireThumbnailBudget(bytes: Int64) async -> Bool {
+        guard !Task.isCancelled, bytes >= 0, bytes <= Self.maxInFlightThumbnailBytes else { return false }
+        if canStartThumbnail(bytes: bytes) {
+            activeThumbnailCount += 1
+            activeThumbnailBytes += bytes
+            return true
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                thumbnailWaiters.append(ThumbnailWaiter(id: id, bytes: bytes, continuation: continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let index = self.thumbnailWaiters.firstIndex(where: { $0.id == id }) else { return }
+                self.thumbnailWaiters.remove(at: index).continuation.resume(returning: false)
+            }
+        }
+    }
+
+    private func releaseThumbnailBudget(bytes: Int64) {
+        activeThumbnailCount = max(0, activeThumbnailCount - 1)
+        activeThumbnailBytes = max(0, activeThumbnailBytes - bytes)
+        while let next = thumbnailWaiters.first, canStartThumbnail(bytes: next.bytes) {
+            thumbnailWaiters.removeFirst()
+            activeThumbnailCount += 1
+            activeThumbnailBytes += next.bytes
+            next.continuation.resume(returning: true)
+        }
+    }
+
+    nonisolated static func readBoundedRegularFile(
+        at url: URL, expectedLength: Int64, maxBytes: Int64
+    ) -> Data? {
+        guard expectedLength >= 0, expectedLength <= maxBytes else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+            (info.st_mode & S_IFMT) == S_IFREG,
+            info.st_size >= 0,
+            info.st_size <= maxBytes,
+            info.st_size == expectedLength
+        else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? handle.read(upToCount: Int(maxBytes) + 1),
+            Int64(data.count) == expectedLength
+        else { return nil }
+        return data
     }
 
     /// A movie thumbnail uses the same encrypted range reader as playback.
     func generateThumbnail(itemID: String, entryID: String? = nil, maxPixel: CGFloat) async -> NSImage? {
-        guard status.isUnlocked, let key = masterKey,
-            let item = allItems.first(where: { $0.id == itemID })
+        let generation = previewGeneration
+        let revision = status.itemsRevision
+        guard status.isUnlocked, maxPixel.isFinite, maxPixel > 0,
+            let item = status.items.first(where: { $0.id == itemID })
         else { return nil }
-        let generation = lockGeneration
         let name: String
         let sourceURL: URL
         let encrypted = item.isEncrypted
+        let length: Int64
+        let expectedSHA256: String?
         if let entryID {
             guard let entry = item.entries.first(where: { $0.id == entryID }) else { return nil }
+            if encrypted {
+                guard PrivateVaultStorage.validComponent(entry.blobID) else { return nil }
+            } else {
+                guard PrivateVaultStorage.validComponent(item.storedFileName),
+                    PrivateVaultStorage.validRelativePath(entry.relativePath) else { return nil }
+            }
             name = entry.fileName
+            length = entry.byteSize
+            expectedSHA256 = entry.sha256Hex
             sourceURL = encrypted
                 ? blobURL(for: entry.blobID)
                 : vaultDirectory.appending(path: item.storedFileName).appending(path: entry.relativePath)
         } else {
-            guard !item.isDirectory else { return nil }
+            guard !item.isDirectory, PrivateVaultStorage.validComponent(item.storedFileName) else { return nil }
             name = item.originalName
+            length = item.byteSize
+            expectedSHA256 = item.sha256Hex
             sourceURL = encrypted
                 ? blobURL(for: item.storedFileName)
                 : vaultDirectory.appending(path: item.storedFileName)
         }
         let ext = (name as NSString).pathExtension.lowercased()
-        let length = item.entries.first { $0.id == entryID }?.byteSize ?? item.byteSize
-        let targetMax = Int(maxPixel.rounded(.up))
-        let taskID = UUID()
+        let isImage = Self.imageExtensions.contains(ext)
+        let isVideo = encrypted && Self.videoExtensions.contains(ext)
+        guard isImage || isVideo else { return nil }
+        let reservedBytes: Int64
+        if isImage {
+            guard length > 0, length <= Self.maxInFlightThumbnailBytes else { return nil }
+            reservedBytes = length
+        } else {
+            reservedBytes = min(max(length, 1), Int64(PrivateVaultCrypto.chunkSize))
+        }
+        let targetMax = Int(min(maxPixel, 720).rounded(.up))
+        let dedupKey = ThumbnailKey(
+            generation: generation, revision: revision,
+            vaultKind: status.viewingHiddenVault ? .hidden : .standard,
+            itemID: itemID,
+            entryID: entryID,
+            maxPixel: targetMax)
 
-        let task = Task.detached(priority: .utility) { () -> CGImage? in
-            if Task.isCancelled { return nil }
-            if Self.imageExtensions.contains(ext) {
-                let data: Data
-                if encrypted {
-                    guard let plain = try? PrivateVaultCrypto.decryptToData(
-                        from: sourceURL, using: key, maxBytes: 40 * 1024 * 1024)
-                    else { return nil }
-                    data = plain
-                } else {
-                    guard let plain = try? Data(contentsOf: sourceURL) else { return nil }
-                    data = plain
-                }
-                if Task.isCancelled { return nil }
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: targetMax
-                ]
-                return CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary)
-            }
-
-            if encrypted, Self.videoExtensions.contains(ext),
-                let movie = PrivateVaultMovie(source: sourceURL, ext: ext, length: length, key: key) {
-                defer { movie.invalidate() }
-                return await withTaskCancellationHandler {
-                    guard !Task.isCancelled else { return nil }
-                    let generator = AVAssetImageGenerator(asset: movie.asset)
-                    generator.appliesPreferredTrackTransform = true
-                    generator.maximumSize = CGSize(width: targetMax, height: targetMax)
-                    let time = CMTime(seconds: 1.0, preferredTimescale: 600)
-                    if let result = try? await generator.image(at: time).image {
-                        return result
+        let sharedTask: Task<CGImage?, Never>
+        if let existing = inFlightThumbnails[dedupKey] {
+            sharedTask = existing.task
+        } else {
+            let sharedID = UUID()
+            let decodeHook = beforeThumbnailDecode
+            let task = Task { @MainActor [weak self] () -> CGImage? in
+                guard let self else { return nil }
+                defer {
+                    if self.inFlightThumbnails[dedupKey]?.id == sharedID {
+                        self.inFlightThumbnails.removeValue(forKey: dedupKey)
                     }
-                    guard !Task.isCancelled else { return nil }
-                    return try? await generator.image(at: .zero).image
+                }
+                guard await self.acquireThumbnailBudget(bytes: reservedBytes) else { return nil }
+                defer { self.releaseThumbnailBudget(bytes: reservedBytes) }
+                guard !Task.isCancelled, self.previewGeneration == generation, self.status.isUnlocked,
+                    self.status.itemsRevision == revision,
+                    let key = self.masterKey,
+                    self.status.items.contains(where: { $0.id == itemID })
+                else { return nil }
+
+                let decodeID = UUID()
+                let decodeTask = Task.detached(priority: .utility) { () -> CGImage? in
+                    if Task.isCancelled { return nil }
+                    if let decodeHook { await decodeHook() }
+                    if Task.isCancelled { return nil }
+                    if isImage {
+                        let data: Data
+                        if encrypted {
+                            guard let plain = try? Self.decryptVerifiedData(
+                                from: sourceURL, using: key,
+                                expectedByteSize: length, expectedSHA256: expectedSHA256,
+                                maxBytes: reservedBytes)
+                            else { return nil }
+                            data = plain
+                        } else {
+                            guard let plain = Self.readBoundedRegularFile(
+                                at: sourceURL, expectedLength: length, maxBytes: reservedBytes)
+                            else { return nil }
+                            data = plain
+                        }
+                        if Task.isCancelled { return nil }
+                        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                        let opts: [CFString: Any] = [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: targetMax
+                        ]
+                        return CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary)
+                    }
+
+                    if isVideo,
+                        let movie = PrivateVaultMovie(source: sourceURL, ext: ext, length: length, key: key) {
+                        defer { movie.invalidate() }
+                        return await withTaskCancellationHandler {
+                            guard !Task.isCancelled else { return nil }
+                            let generator = AVAssetImageGenerator(asset: movie.asset)
+                            generator.appliesPreferredTrackTransform = true
+                            generator.maximumSize = CGSize(width: targetMax, height: targetMax)
+                            let time = CMTime(seconds: 1.0, preferredTimescale: 600)
+                            if let result = try? await generator.image(at: time).image {
+                                return result
+                            }
+                            guard !Task.isCancelled else { return nil }
+                            return try? await generator.image(at: .zero).image
+                        } onCancel: {
+                            movie.invalidate()
+                        }
+                    }
+                    return nil
+                }
+                self.thumbnailTasks[decodeID] = decodeTask
+                defer { self.thumbnailTasks.removeValue(forKey: decodeID) }
+                return await withTaskCancellationHandler {
+                    await decodeTask.value
                 } onCancel: {
-                    movie.invalidate()
+                    decodeTask.cancel()
                 }
             }
-            return nil
-        }
-        thumbnailTasks[taskID] = task
-        defer { thumbnailTasks.removeValue(forKey: taskID) }
-        let cgImage = await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
+            inFlightThumbnails[dedupKey] = (sharedID, task)
+            sharedTask = task
         }
 
-        guard lockGeneration == generation, status.isUnlocked, let cgImage else { return nil }
+        let cgImage = await sharedTask.value
+        guard !Task.isCancelled, previewGeneration == generation, status.isUnlocked,
+            status.itemsRevision == revision,
+            status.items.contains(where: { $0.id == itemID }), let cgImage else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
@@ -791,8 +1248,34 @@ final class PrivateVaultService {
 
     // MARK: - Internal Auth & Migration
 
+    /// The caller owns this descriptor. Closing it releases the nonblocking lock.
+    private func acquireVaultLock() throws -> Int32 {
+        let fd = Darwin.open(vaultDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw PrivateVaultStorage.mapPOSIX(errno) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(fd)
+            throw PrivateVaultStorage.Failure.stale
+        }
+        return fd
+    }
+
+    private struct HeaderSyncError: Error {
+        let underlying: Error
+    }
+
+    private func verifyKey(_ key: SymmetricKey, verifier: Data) -> Bool {
+        (try? PrivateVaultCrypto.openData(verifier, using: key, aad: Self.metaVerifierAAD))
+            == Self.metaVerifierPlaintext
+    }
+
     private func openVaultAfterAuth(fromLauncher: Bool) -> Bool {
+        guard let keyBackend else { return false }
+        status.needsRecoveryCode = false
         do {
+            try prepareBaseVaultDirectory()
+            // Check for first use and mutate subdirs under the same lock as Keychain and header writes.
+            let directory = try acquireVaultLock()
+            defer { Darwin.close(directory) }
             try prepareDirectories()
             let fm = FileManager.default
             let headerExists = try PrivateVaultStorage.exists(metaURL)
@@ -810,7 +1293,24 @@ final class PrivateVaultService {
                     status.lastError = "Enter your recovery code to unlock this vault."
                     return false
                 }
-                return try finishUnlock(using: existing, fromLauncher: fromLauncher)
+                var keyVerified = false
+                if let verifier = meta.keyVerifier {
+                    guard verifyKey(existing, verifier: verifier) else {
+                        status.needsRecoveryCode = true
+                        status.lastError =
+                            "The stored Keychain key doesn’t match this vault. Enter your recovery code to unlock it."
+                        return false
+                    }
+                    keyVerified = true
+                }
+                do {
+                    return try finishUnlock(using: existing, fromLauncher: fromLauncher)
+                } catch PrivateVaultCrypto.CryptoError.corruptChunk where catalogExists && !keyVerified {
+                    status.needsRecoveryCode = true
+                    status.lastError =
+                        "The stored Keychain key couldn’t unlock this vault. Enter your recovery code to unlock it."
+                    return false
+                }
             }
             // Never create a new key over an existing vault, even with a missing header.
             if catalogExists {
@@ -818,26 +1318,42 @@ final class PrivateVaultService {
                     throw PrivateVaultStorage.Failure.catalog
                 }
                 _ = try readCatalog(using: existing)
-                try installRecoveryHeader(for: existing)
+                try installRecoveryHeader(for: existing, vaultFD: directory)
                 return try finishUnlock(using: existing, fromLauncher: fromLauncher)
+            }
+            if (try keyBackend.loadMasterKey()) != nil {
+                status.lastError =
+                    "Couldn’t create a new vault because a vault key already exists in Keychain. Restore your vault files or remove the existing Keychain item first."
+                return false
             }
             let freshKey = PrivateVaultCrypto.generateMasterKey()
             try keyBackend.saveMasterKey(freshKey)
             guard try keyBackend.loadMasterKey() == freshKey else { throw PrivateVaultCrypto.CryptoError.invalidKey }
-            try installRecoveryHeader(for: freshKey)
+            try installRecoveryHeader(for: freshKey, vaultFD: directory)
             return try finishUnlock(using: freshKey, fromLauncher: fromLauncher)
+        } catch let syncError as HeaderSyncError {
+            status.lastError =
+                "Save the recovery code shown now. The vault header was created, but directory sync failed—lock and unlock again to verify before adding files. "
+                + PrivateVaultStorage.errorMessage(for: syncError.underlying)
+            return false
         } catch {
-            status.needsRecoveryCode = loadMetaHeader() != nil
             status.lastError = "Couldn’t unlock vault. " + PrivateVaultStorage.errorMessage(for: error)
             return false
         }
     }
 
-    private func installRecoveryHeader(for key: SymmetricKey) throws {
+    private func installRecoveryHeader(for key: SymmetricKey, vaultFD: Int32) throws {
         let code = PrivateVaultCrypto.generateRecoveryCode()
         let wrapped = try PrivateVaultCrypto.wrapMasterKey(key, recoveryCode: code)
-        let meta = MetaHeader(version: 2, wrappedKeyByRecovery: wrapped)
-        try saveMetaHeader(meta)
+        let verifier = try PrivateVaultCrypto.sealData(
+            Self.metaVerifierPlaintext, using: key, aad: Self.metaVerifierAAD)
+        let meta = MetaHeader(version: 2, wrappedKeyByRecovery: wrapped, keyVerifier: verifier)
+        do {
+            try saveMetaHeader(meta, vaultFD: vaultFD)
+        } catch let syncError as HeaderSyncError {
+            status.pendingRecoveryCode = code
+            throw syncError
+        }
         guard loadMetaHeader() == meta else { throw PrivateVaultStorage.Failure.catalog }
         status.pendingRecoveryCode = code
     }
@@ -980,11 +1496,8 @@ final class PrivateVaultService {
     /// manifest untouched. After rename, keep both copies until the new catalog is confirmed.
     private func commit(_ candidate: [Item]) throws {
         guard masterKey != nil, status.isUnlocked else { throw PrivateVaultStorage.Failure.locked }
-        let directory = Darwin.open(vaultDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { throw PrivateVaultStorage.mapPOSIX(errno) }
+        let directory = try acquireVaultLock()
         defer { Darwin.close(directory) }
-        guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw PrivateVaultStorage.Failure.stale }
-        defer { flock(directory, LOCK_UN) }
         try commitLocked(candidate, vaultFD: directory)
     }
 
@@ -1013,8 +1526,10 @@ final class PrivateVaultService {
         guard renamex_np(staged.path, encryptedManifestURL.path, flags) == 0 else {
             throw PrivateVaultStorage.mapPOSIX(errno)
         }
-        _ = Darwin.fsync(vaultFD)
-        guard (try? Data(contentsOf: encryptedManifestURL)) == sealed else {
+        // A rename may already have published the catalog. Never discard its blobs
+        // or unlink the only source if directory synchronization fails afterwards.
+        guard synchronizeCatalog(vaultFD) == 0,
+            (try? Data(contentsOf: encryptedManifestURL)) == sealed else {
             lock()
             throw PublishedCatalogError()
         }
@@ -1038,20 +1553,45 @@ final class PrivateVaultService {
         }
     }
 
-    private func removeBlobs(for item: Item) {
+    private func removeBlobs(for item: Item) -> Int {
         let fm = FileManager.default
-        if item.isDirectory {
-            for entry in item.entries {
-                try? fm.removeItem(at: blobURL(for: entry.blobID))
+        let names = item.isDirectory
+            ? item.entries.map(\.blobID)
+            : (item.storedFileName.isEmpty ? [] : [item.storedFileName])
+        var failedCount = 0
+        for name in names {
+            guard PrivateVaultStorage.validComponent(name) else {
+                Self.logger.error("Skipped removing vault blob with invalid identifier")
+                failedCount += 1
+                continue
             }
-        } else if !item.storedFileName.isEmpty {
-            try? fm.removeItem(at: blobURL(for: item.storedFileName))
+            do {
+                try fm.removeItem(at: blobURL(for: name))
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                continue
+            } catch let error as POSIXError where error.code == .ENOENT {
+                continue
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+                    continue
+                }
+                Self.logger.error("Failed to remove vault blob file (\(nsError.domain, privacy: .public) code \(nsError.code))")
+                failedCount += 1
+            }
         }
+        return failedCount
     }
 
     private func publishVisibleItems() {
+        if launcherSelection.share.isPresented { launcherSelection.cancel() }
+        clearShare()
         let targetKind: VaultKind = status.viewingHiddenVault ? .hidden : .standard
+        status.itemsRevision &+= 1
         status.items = allItems.filter { $0.vaultKind == targetKind }
+        if let previewState, !status.items.contains(where: { $0.id == previewState.itemID }) {
+            invalidatePreviews()
+        }
         status.itemCount = allItems.filter { $0.vaultKind == .standard }.count
     }
 
@@ -1065,26 +1605,25 @@ final class PrivateVaultService {
         return try? JSONDecoder().decode(MetaHeader.self, from: data)
     }
 
-    private func saveMetaHeader(_ meta: MetaHeader) throws {
-        try prepareDirectories()
+    private func saveMetaHeader(_ meta: MetaHeader, vaultFD: Int32) throws {
         let data = try JSONEncoder().encode(meta)
-        let writer = try PrivateVaultCrypto.exclusiveWriter(at: metaURL)
-        var finished = false
+        let stage = vaultDirectory.appending(path: ".header-" + UUID().uuidString)
+        let writer = try PrivateVaultCrypto.exclusiveWriter(at: stage)
+        var writerClosed = false
         defer {
-            if !finished {
-                try? writer.close()
-                try? FileManager.default.removeItem(at: metaURL)
-            }
+            if !writerClosed { try? writer.close() }
+            try? FileManager.default.removeItem(at: stage)
         }
         try writer.write(contentsOf: data)
         try writer.synchronize()
         try writer.close()
-        finished = true
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metaURL.path)
-        let dirFD = Darwin.open(vaultDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        if dirFD >= 0 {
-            _ = Darwin.fsync(dirFD)
-            Darwin.close(dirFD)
+        writerClosed = true
+        guard renamex_np(stage.path, metaURL.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw PrivateVaultStorage.mapPOSIX(errno)
+        }
+        guard synchronizeCatalog(vaultFD) == 0 else {
+            let code = errno
+            throw HeaderSyncError(underlying: PrivateVaultStorage.mapPOSIX(code == 0 ? EIO : code))
         }
     }
 
@@ -1092,12 +1631,22 @@ final class PrivateVaultService {
         blobsDirectory.appending(path: blobID, directoryHint: .notDirectory)
     }
 
+    private func prepareBaseVaultDirectory() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: vaultDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try PrivateVaultStorage.validateFolder(vaultDirectory)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: vaultDirectory.path)
+    }
+
     private func prepareDirectories() throws {
         let fm = FileManager.default
+        try prepareBaseVaultDirectory()
         for dir in [vaultDirectory, blobsDirectory, tempDirectory] {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try PrivateVaultStorage.validateFolder(dir)
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            if dir != vaultDirectory {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try PrivateVaultStorage.validateFolder(dir)
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            }
             let marker = dir.appending(path: ".metadata_never_index")
             if !fm.fileExists(atPath: marker.path) {
                 fm.createFile(atPath: marker.path, contents: Data())
@@ -1110,7 +1659,15 @@ final class PrivateVaultService {
     }
 
     private func prepareDirectoriesAndWipeTemp() {
-        do { try prepareDirectories() } catch { status.lastError = PrivateVaultStorage.errorMessage(for: error); return }
+        do {
+            try prepareBaseVaultDirectory()
+            guard let fd = try? acquireVaultLock() else { return }
+            defer { Darwin.close(fd) }
+            try prepareDirectories()
+        } catch {
+            status.lastError = PrivateVaultStorage.errorMessage(for: error)
+            return
+        }
         wipeAllTempFiles()
     }
 
@@ -1204,5 +1761,132 @@ final class PrivateVaultMovie: NSObject, AVAssetResourceLoaderDelegate, @uncheck
             if !request.isCancelled { request.finishLoading(with: error) }
         }
         return true
+    }
+}
+
+struct VaultBatchProgress: Codable, Sendable, Equatable {
+    let id: UUID
+    var processed: Int
+    let total: Int
+}
+
+struct VaultBatchRequest: Codable, Sendable {
+    enum Action: Codable, Sendable, Equatable {
+        case share
+        case restore
+        case move(URL)
+    }
+
+    var id = UUID()
+    let revision: UInt64
+    let ids: [String]
+    let action: Action
+}
+
+struct VaultBatchReport: Codable, Sendable {
+    var completed: [String] = []
+    var shareURLs: [URL] = []
+}
+
+extension PrivateVaultService {
+    /// The owner retains the authenticated receipts until the originating picker finishes.
+    /// Only the current request can release them; stale, mismatched, or already-cleared IDs
+    /// are ignored safely without disturbing an active share. Never accept cleanup paths over IPC.
+    func finishShare(_ id: UUID) {
+        guard shareID == id else { return }
+        clearShare()
+    }
+
+    private func clearShare() {
+        shareTask?.cancel()
+        shareTask = nil
+        shareID = nil
+        for stage in shareStages {
+            do { try stage.cleanup() }
+            catch { status.lastError = String(localized: "Temporary files will be removed on the next unlock.") }
+        }
+        shareStages.removeAll()
+    }
+
+    func performBatch(_ request: VaultBatchRequest) async -> VaultBatchReport {
+        var report = VaultBatchReport()
+        let ids = request.ids
+        guard !Task.isCancelled, status.isUnlocked, status.itemsRevision == request.revision,
+            status.batchProgress == nil, shareID == nil, status.migrationProgress == nil,
+            !ids.isEmpty, Set(ids).count == ids.count,
+            Set(ids).isSubset(of: Set(status.items.lazy.filter(\.isEncrypted).map(\.id)))
+        else { return report }
+        let sharing = request.action == .share
+        if sharing { shareID = request.id }
+        status.batchProgress = .init(id: request.id, processed: 0, total: ids.count)
+        defer {
+            if status.batchProgress?.id == request.id { status.batchProgress = nil }
+        }
+        var revision = request.revision
+        for id in ids {
+            guard !Task.isCancelled, status.isUnlocked, status.itemsRevision == revision,
+                let item = status.items.first(where: { $0.id == id && $0.isEncrypted })
+            else { break }
+            if sharing {
+                guard let url = await prepareShare(item, request: request) else { break }
+                report.shareURLs.append(url)
+                report.completed.append(id)
+            } else {
+                let parent: URL?
+                if case .move(let folder) = request.action { parent = folder } else { parent = nil }
+                // Unknown legacy parent identities require the explicit destination picker.
+                if await restoreAsync(id: id, to: parent, allowUnverifiedParent: false) {
+                    report.completed.append(id)
+                    revision &+= 1
+                }
+            }
+            guard status.batchProgress?.id == request.id else { break }
+            status.batchProgress?.processed += 1
+        }
+        if sharing && (Task.isCancelled || report.completed.count != ids.count ||
+            shareID != request.id || status.itemsRevision != revision) {
+            finishShare(request.id)
+            return VaultBatchReport()
+        }
+        return report
+    }
+
+    private func prepareShare(_ item: Item, request: VaultBatchRequest) async -> URL? {
+        guard let key = masterKey, shareID == request.id else { return nil }
+        do {
+            try checkCurrentCatalog()
+            let vault = vaultDirectory
+            let blobs = blobsDirectory
+            let worker = Task.detached(priority: .userInitiated) {
+                try PrivateVaultStorage.stageRestore(
+                    item: item, vault: vault, blobs: blobs, key: key,
+                    destinationParent: FileManager.default.temporaryDirectory, forSharing: true)
+            }
+            shareTask = worker
+            defer { if shareID == request.id { shareTask = nil } }
+            let stage = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, shareID == request.id, status.isUnlocked,
+                status.itemsRevision == request.revision, status.items.contains(item),
+                stage.receipt.matches() else {
+                try? stage.cleanup()
+                return nil
+            }
+            do {
+                try checkCurrentCatalog()
+            } catch {
+                try? stage.cleanup()
+                throw error
+            }
+            shareStages.append(stage)
+            return stage.folder.appending(path: "item", directoryHint: .isDirectory)
+                .appending(path: item.originalName, directoryHint: item.isDirectory ? .isDirectory : .notDirectory)
+        } catch {
+            if shareID == request.id, !Task.isCancelled {
+                status.lastError = String(localized: "Couldn’t prepare the selected files for sharing.")
+            }
+            return nil
+        }
     }
 }

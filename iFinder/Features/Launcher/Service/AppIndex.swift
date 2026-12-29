@@ -401,6 +401,9 @@ final class AppIndex {
     private(set) var unlistedCommands: Set<CommandID> = []
     private var nameCache = BundleNameCache()
     private var paneCache: SettingsPaneScanner.Cache?
+    @ObservationIgnored private var scopeWatcher: FileSystemWatcher?
+    @ObservationIgnored private var lastScan: ContinuousClock.Instant?
+    @ObservationIgnored private var needsScan = true
     private var isRefreshing = false
     /// Set when a refresh lands mid-scan, so a scope edit is never silently dropped.
     private var refreshPending = false
@@ -565,23 +568,54 @@ final class AppIndex {
     /// Wires the scopes, re-indexing on edit rather than waiting for the next open.
     func start(settings: AppSettings) {
         self.settings = settings
+        if apps.isEmpty { publishEntries() }
+        watchScopes()
         observeSearchScopes()
     }
 
     /// Fires synchronously on main before the write lands, so the task re-arms, then rescans.
     private func observeSearchScopes() {
+        guard ProcessRole.current == .main else { return }
         withObservationTracking {
             _ = settings?.searchScopes
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
+                self.watchScopes()
                 self.observeSearchScopes()
                 await self.refresh()
             }
         }
     }
 
-    /// Re-scan on every open; reopens collapse, and an unchanged set does no UI work.
+    private func watchScopes() {
+        needsScan = true
+        guard ProcessRole.current == .main else { return }
+        let paths = (settings?.searchScopes ?? SearchScopes.defaults).map(SearchScopes.expand)
+        scopeWatcher = paths.isEmpty ? nil : FileSystemWatcher(
+            paths: paths, since: UInt64.max, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.needsScan = true }
+        }
+    }
+
+    /// A periodic fallback covers dropped events, new symlink targets and localization changes.
+    func refreshIfNeeded() async {
+        guard !isRefreshing else { return }
+        if !needsScan, let lastScan, ContinuousClock.now - lastScan < .seconds(60) { return }
+        await refresh()
+    }
+
+    func hasVisibleAlias(_ query: String, visibility: VisibilityStore) -> Bool {
+        guard !aliases.aliases.isEmpty, !query.isEmpty else { return false }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return aliases.aliases.contains { key, alias in
+            alias.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+                && apps.contains { $0.preferenceKey == key && visibility.isVisible($0) }
+        }
+    }
+
     func refresh() async {
         guard !isRefreshing else {
             refreshPending = true
@@ -591,6 +625,7 @@ final class AppIndex {
         defer { isRefreshing = false }
         repeat {
             refreshPending = false
+            needsScan = false
             let scopes = settings?.searchScopes ?? SearchScopes.defaults
             let reusingPanes = paneCache
             let languages = BundleLocalization.indexedLanguages(systemLanguages())
@@ -599,6 +634,7 @@ final class AppIndex {
                 AppIndex.scan(
                     scopes: scopes, languages: languages, cache: reusing, paneCache: reusingPanes)
             }.value
+            lastScan = .now
             nameCache = cache
             paneCache = panes
             guard found != discoveredEntries else { continue }

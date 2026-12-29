@@ -45,6 +45,9 @@ nonisolated enum PrivateVaultStorage {
     }
 
     static func errorMessage(for error: Error) -> String {
+        if let partial = error as? PartialRemovalError {
+            return errorMessage(for: partial.underlying)
+        }
         if let failure = error as? Failure, let message = failure.errorDescription {
             return message
         }
@@ -110,6 +113,13 @@ nonisolated enum PrivateVaultStorage {
         if lstat(url.path, &info) == 0 { return true }
         if errno == ENOENT { return false }
         throw mapPOSIX(errno)
+    }
+
+    static func synchronizeDirectory(_ url: URL) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw mapPOSIX(errno) }
+        defer { Darwin.close(fd) }
+        guard Darwin.fsync(fd) == 0 else { throw mapPOSIX(errno) }
     }
 
     static func validateFolder(_ url: URL) throws {
@@ -241,6 +251,14 @@ nonisolated enum PrivateVaultStorage {
         }
     }
 
+    struct PartialRemovalError: Error, Sendable {
+        let removedFilePaths: [String]
+        let removedDirectoryPaths: [String]
+        let survivingFileCount: Int
+        let survivingDirectoryCount: Int
+        let underlying: Error
+    }
+
     struct Snapshot: Equatable, Sendable {
         let source: URL
         let root: Stamp
@@ -276,20 +294,43 @@ nonisolated enum PrivateVaultStorage {
         /// Never recursively delete the source. Only remove verified files followed by empty
         /// directories. New children cause rmdir to fail and retain the complete encrypted copy.
         func removeOriginal() throws {
-            try check()
-            if !root.directory {
-                try unlinkFile(source, stamp: root)
-                return
+            let totalFiles = root.directory ? children.values.filter { !$0.directory }.count : 1
+            let totalDirectories = root.directory ? children.values.filter(\.directory).count + 1 : 0
+            var removedFiles: [String] = []
+            var removedDirectories: [String] = []
+            do {
+                try check()
+                if !root.directory {
+                    try unlinkFile(source, stamp: root)
+                    return
+                }
+                let filePaths = children.filter { !$0.value.directory }.keys.sorted()
+                for path in filePaths {
+                    guard let stamp = children[path] else { throw Failure.changed }
+                    let target = source.appending(path: path)
+                    try unlinkFile(target, stamp: stamp)
+                    removedFiles.append(target.path)
+                }
+                let folders = children.filter { $0.value.directory }.keys.sorted { $0.utf8.count > $1.utf8.count }
+                for path in folders {
+                    guard let stamp = children[path] else { throw Failure.changed }
+                    let target = source.appending(path: path)
+                    try removeDirectory(target, stamp: stamp)
+                    removedDirectories.append(target.path)
+                }
+                try removeDirectory(source, stamp: root)
+                removedDirectories.append(source.path)
+            } catch {
+                if root.directory {
+                    throw PartialRemovalError(
+                        removedFilePaths: removedFiles,
+                        removedDirectoryPaths: removedDirectories,
+                        survivingFileCount: max(0, totalFiles - removedFiles.count),
+                        survivingDirectoryCount: max(0, totalDirectories - removedDirectories.count),
+                        underlying: error)
+                }
+                throw error
             }
-            for (path, stamp) in children where !stamp.directory {
-                try unlinkFile(source.appending(path: path), stamp: stamp)
-            }
-            let folders = children.filter { $0.value.directory }.keys.sorted { $0.utf8.count > $1.utf8.count }
-            for path in folders {
-                guard let stamp = children[path] else { throw Failure.changed }
-                try removeDirectory(source.appending(path: path), stamp: stamp)
-            }
-            try removeDirectory(source, stamp: root)
         }
 
         private func unlinkFile(_ url: URL, stamp: Stamp) throws {
@@ -384,6 +425,7 @@ nonisolated enum PrivateVaultStorage {
             childCount: entries.count, vaultKind: kind, isEncrypted: true,
             sha256Hex: file?.sha256Hex, entries: entries,
             directoryPaths: directories, batchFolder: batchFolder, metadata: metadata)
+        try synchronizeDirectory(blobs)
         completed = true
         return Prepared(snapshot: snapshot, item: item, writes: writes)
     }
@@ -566,6 +608,8 @@ nonisolated enum PrivateVaultStorage {
                 try handle.synchronize()
                 try handle.close()
                 writer = nil
+                // Ensure an interrupted plaintext stage has a durable recovery record.
+                try PrivateVaultStorage.synchronizeDirectory(vault)
                 self.receipt = receipt
                 self.record = record
                 self.descriptor = fd
@@ -608,7 +652,7 @@ nonisolated enum PrivateVaultStorage {
     /// merge with an existing folder or replace a file, even if it appeared during decryption.
     static func stageRestore(
         item: Item, vault: URL, blobs: URL, key: SymmetricKey,
-        destinationParent: URL? = nil, allowUnverifiedParent: Bool = false
+        destinationParent: URL? = nil, allowUnverifiedParent: Bool = false, forSharing: Bool = false
     ) throws -> RestoreStage {
         let fm = FileManager.default
         let isExplicitDestination = destinationParent != nil
@@ -626,8 +670,16 @@ nonisolated enum PrivateVaultStorage {
             allowUnverifiedParent: allowUnverifiedParent,
             isExplicitDestination: isExplicitDestination)
         let stage = try RestoreStage(parent: parent, vault: vault, key: key)
-        let staging = stage.folder
-        let file = staging.appending(path: "item", directoryHint: item.isDirectory ? .isDirectory : .notDirectory)
+        let staging = stage.folder.appending(path: "item")
+        let file: URL
+        if forSharing {
+            // The recovery receipt owns exactly "item". Keep even a named share inside
+            // that subtree so interrupted shares use the same authenticated cleanup.
+            try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            file = staging.appending(path: item.originalName, directoryHint: item.isDirectory ? .isDirectory : .notDirectory)
+        } else {
+            file = staging
+        }
 
         func decrypt(_ id: String, into dest: URL, bytes: Int64, digest: String?) throws {
             try Task.checkCancellation()
@@ -657,6 +709,13 @@ nonisolated enum PrivateVaultStorage {
             guard path.isEmpty || validRelativePath(path) else { throw Failure.catalog }
             let destination = path.isEmpty ? file : file.appending(path: path)
             try attributes.apply(to: destination)
+        }
+        if item.isDirectory {
+            for path in item.directoryPaths.sorted(by: { $0.utf8.count > $1.utf8.count }) {
+                try Task.checkCancellation()
+                try synchronizeDirectory(file.appending(path: path))
+            }
+            try synchronizeDirectory(file)
         }
         try Task.checkCancellation()
         return stage

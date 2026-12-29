@@ -69,6 +69,12 @@ extension SettingsTab {
             ]
         case .clipboard: [.clipboardHistory, .pasteSequentially]
         case .emoji: [.searchEmoji]
+        case .systemActions: [.cycleMoodMode, .restoreMoodMode]
+        case .extensions:
+            [
+                .captureScreenText, .cycleBluetoothAudio, .toggleTimer, .startStopwatch,
+                .openPortManager, .openMediaActions, .openOfflineTranslate
+            ]
         case .calendar:
             [.joinNextMeeting, .mySchedule, .createEvent, .copyMeetingLink, .openInCalendar]
         default: []

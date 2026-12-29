@@ -226,8 +226,12 @@ final class ClipboardCoordinator {
         windowController.quickLook.toggle(url, title: title)
     }
 
-    /// Nil only for a vanished file or image, which the HUD reports rather than hand over a dead path.
+    /// Nil only for a vanished row, which the HUD reports rather than hand over dead or partial data.
     func dragPayload(for item: ClipboardItem) -> ClipDragPayload? {
+        if item.kind == .text {
+            guard let text = clipboardStore.resolvedText(for: item) else { return nil }
+            return item.dragPayload(resolvedText: text)
+        }
         let payload = item.dragPayload
         guard case .file = payload else { return payload }
         return clipURL(for: item).map(ClipDragPayload.file)

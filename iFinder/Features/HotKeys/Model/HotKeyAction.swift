@@ -14,6 +14,7 @@ enum HotKeyAction: Codable, Hashable, Sendable {
     case windowLayout(id: UUID)
     case windowRoom(id: UUID)
     case customWindowSize(id: UUID)
+    case moodMode(id: UUID)
     case quicklink(id: UUID)
     case quickAction(id: UUID)
     case appleShortcut(id: UUID)
@@ -35,6 +36,8 @@ enum HotKeyAction: Codable, Hashable, Sendable {
         case .windowRoom(let id): "hotkey.windowRoom." + id.uuidString.lowercased()
         case .customWindowSize(let id):
             "hotkey.customWindowSize." + id.uuidString.lowercased()
+        case .moodMode(let id):
+            "hotkey.moodMode." + id.uuidString.lowercased()
         case .quicklink(let id): "hotkey.quicklink." + id.uuidString.lowercased()
         case .quickAction(let id): "hotkey.quickAction." + id.uuidString.lowercased()
         case .appleShortcut(let id): "hotkey.appleShortcut." + id.uuidString.lowercased()

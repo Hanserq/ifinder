@@ -64,7 +64,7 @@
 	<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>iFinder uses automation for system actions you run and to show and control playback when you connect Music or Spotify.</string>
+	<string>iFinder uses automation to run system actions, control playback in Music or Spotify, and read your Finder selection for image and PDF actions.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>iFinder shows a camera preview so you can check yourself, and take a photo to the clipboard.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -74,7 +74,7 @@
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>iFinder accesses your events to show your schedule and let you join meetings.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>iFinder uses Bluetooth access only when you run the Toggle Bluetooth action.</string>
+	<string>iFinder uses Bluetooth to list paired devices, show battery levels, connect or disconnect devices, and turn Bluetooth on or off.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>iFinder · AGPL-3.0-or-later · See LICENSE and NOTICE.md</string>
 </dict>

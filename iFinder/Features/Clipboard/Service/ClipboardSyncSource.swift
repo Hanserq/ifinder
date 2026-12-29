@@ -47,7 +47,7 @@ final class ClipboardSyncSource: SyncSource {
 
     func payload(for key: String) async -> Data? {
         guard isActive(), let row = held[key].flatMap(Self.representative(of:)),
-            let item = store.item(id: row.id),
+            let item = store.item(id: row.id), !item.isPreviewTruncated,
             item.createdAt == row.createdAt, item.pinnedAt == row.pinnedAt,
             Self.key(of: item, imagesDir: store.imagesDir) == key
         else { return nil }

@@ -25,6 +25,10 @@ struct RootPaletteView: View {
     @Environment(SnippetsStore.self) private var snippets
     @Environment(AppSettings.self) private var settings
     @Environment(\.metrics) private var metrics
+    @AppStorage(PrivateVaultScreen.viewModeDefaultsKey)
+    private var privateVaultViewModeRaw = FileSearchViewMode.grid.rawValue
+    @AppStorage(PrivateVaultScreen.blurPreviewsDefaultsKey)
+    private var privateVaultBlurPreviews = false
     @FocusState private var searchFocused: Bool
     /// Kept apart from the search field's own focus. See docs/features/palette.md.
     @FocusState private var argumentFocused: String?
@@ -72,6 +76,7 @@ struct RootPaletteView: View {
             }
             if vm.query.isEmpty { vm.query = request.filter }
             land()
+            core.paletteCoordinator.focusAfterVaultUnlock()
         }
     }
 
@@ -83,6 +88,22 @@ struct RootPaletteView: View {
         case .expanded: true
         case .compactBar: false
         case .compactWidgets: vm.selection == 0 && vm.selectedWidget != nil
+        }
+    }
+
+    private func updateLauncherQuery() {
+        let special = !vm.isComposing && vm.argumentEntryID == nil && (vm.invokedTool != nil
+            || !core.appIndex.hasVisibleAlias(vm.query, visibility: core.visibility))
+        core.webSuggest.update(query: vm.query, enabled: special)
+        core.launcherUtilities.update(query: vm.query, enabled: special)
+        // Use the actual result set so hidden tools and empty matches retain ordinary search.
+        if vm.isComposing || vm.argumentEntryID != nil
+            || (special && (WebSuggestService.parse(vm.query) != nil
+                || (LauncherUtilitiesService.matches(vm.query)
+                    && !core.launcherUtilities.entries(for: vm.query).isEmpty))) {
+            fileSearch.cancel()
+        } else {
+            core.fileSearchCoordinator.searchFromLauncher(vm.query)
         }
     }
 
@@ -469,8 +490,20 @@ struct RootPaletteView: View {
 
     /// Split from `body` for the same reason `keyHandlers` is: one chain cannot carry them all.
     @ViewBuilder
+    private func vaultObservers(_ content: some View) -> some View {
+        content
+            .onChange(of: core.privateVault.status.isUnlocked) { _, unlocked in
+                if !unlocked { PrivateVaultLauncherThumbnailCache.purge() }
+                if vm.mode == .privateVault { core.paletteCoordinator.syncPaletteSize() }
+            }
+            .onChange(of: core.privateVault.status.viewingHiddenVault) { _, _ in
+                PrivateVaultLauncherThumbnailCache.purge()
+            }
+    }
+
+    @ViewBuilder
     private func stateObservers(_ content: some View) -> some View {
-        emojiObservers(content)
+        vaultObservers(emojiObservers(content))
             // Every show bumps focusToken so the search field refocuses.
             .onChange(of: vm.focusToken) {
                 resetCompactSelection()
@@ -505,13 +538,12 @@ struct RootPaletteView: View {
                     openVault(request)
                     return
                 }
-                if vm.mode == .fileSearch { vm.isBrowsingResults = false }
+                if vm.mode == .fileSearch || vm.mode == .privateVault {
+                    vm.isBrowsingResults = false
+                }
                 land(restoringSelection: true)
                 if vm.mode == .fileSearch { fileSearch.search(vm.query, filter: vm.fileSearchFilter) }
-                if vm.mode == .launcher { core.fileSearchCoordinator.searchFromLauncher(vm.query) }
-                core.webSuggest.update(query: vm.query, enabled: vm.mode == .launcher && !vm.isComposing)
-                core.launcherUtilities.update(
-                    query: vm.query, enabled: vm.mode == .launcher && !vm.isComposing)
+                if vm.mode == .launcher { updateLauncherQuery() }
                 if vm.mode == .dictionary { dictionary.lookUp(vm.query) }
                 if vm.mode == .menuSearch { menuSearch.filter(vm.query) }
                 if vm.mode == .switchWindows { windowSwitch.filter(vm.query) }
@@ -536,12 +568,13 @@ struct RootPaletteView: View {
                 if vm.mode != .privateVault {
                     vm.resetVaultNavigation()
                     core.privateVault.lockFromLauncher()
+                    PrivateVaultLauncherThumbnailCache.purge()
                 }
                 // Entering with no query is the blank screen's own request for recents.
                 if vm.mode == .fileSearch {
                     fileSearch.search(vm.query, filter: vm.fileSearchFilter)
                 } else if vm.mode == .launcher {
-                    core.fileSearchCoordinator.searchFromLauncher(vm.query)
+                    updateLauncherQuery()
                 } else {
                     fileSearch.cancel()
                 }
@@ -592,6 +625,7 @@ struct RootPaletteView: View {
             }
             // The first show builds this view after `prepare`, so no handler saw that reset.
             .onAppear {
+                if vm.mode == .launcher { updateLauncherQuery() }
                 searchFocused = !screen.hidesSearchField
                 land()
                 focusPendingArgument()
@@ -972,6 +1006,38 @@ struct RootPaletteView: View {
                     help: String(localized: "Filter by type  ⇥ / ⌘P"),
                     action: toggleFileSearchFilter)
             }
+            if !isCollapsed, vm.mode == .privateVault, core.privateVault.status.isUnlocked {
+                headerGutter(width: metrics.spacing.md)
+                Button {
+                    privateVaultBlurPreviews.toggle()
+                } label: {
+                    Image(systemName: privateVaultBlurPreviews ? "eye.slash.fill" : "eye")
+                        .font(.system(size: metrics.scaled(12), weight: .semibold))
+                        .foregroundStyle(
+                            privateVaultBlurPreviews
+                                ? Theme.Colors.textPrimary : Theme.Colors.textSecondary)
+                        .frame(width: metrics.scaled(28), height: metrics.scaled(28))
+                        .background(
+                            RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
+                                .fill(
+                                    privateVaultBlurPreviews
+                                        ? Theme.Colors.controlHover : Theme.Colors.controlSurface))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: metrics.radius.barControl, style: .continuous)
+                                .strokeBorder(Theme.Colors.separator.opacity(0.65), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help(
+                    privateVaultBlurPreviews
+                        ? String(localized: "Privacy blur on — click to reveal previews")
+                        : String(localized: "Blur image and video previews"))
+                headerGutter(width: metrics.spacing.md)
+                FileSearchViewModeToggle(
+                    selection: Binding(
+                        get: { FileSearchViewMode(rawValue: privateVaultViewModeRaw) ?? .grid },
+                        set: { privateVaultViewModeRaw = $0.rawValue }))
+            }
             if !isCollapsed, vm.mode == .emoji {
                 headerGutter(width: metrics.spacing.md)
                 HeaderMenuButton(
@@ -1143,13 +1209,34 @@ struct RootPaletteView: View {
         .accessibilityIdentifier("palette.menu")
     }
 
+    private func showsQuickLookHint(showActions: Bool) -> Bool {
+        guard vm.isBrowsingResults, showActions else { return false }
+        if vm.mode == .fileSearch { return true }
+        if vm.mode == .privateVault, core.privateVault.status.isUnlocked {
+            return PrivateVaultScreen.canQuickLookSelected(vault: core.privateVault, vm: vm)
+        }
+        return false
+    }
+
+    private func triggerQuickLook() {
+        switch vm.mode {
+        case .fileSearch:
+            _ = core.fileSearchCoordinator.quickLookSelected()
+        case .privateVault:
+            _ = PrivateVaultScreen.quickLookSelected(
+                vault: core.privateVault, vm: vm, viewer: core.privateVaultViewer)
+        default:
+            break
+        }
+    }
+
     private func actionGroup(
         pillLabel: String?, formPrimaryShortcut: Bool, primaryActionEnabled: Bool,
         destructivePrimary: Bool, showActions: Bool
     ) -> some View {
         HStack(spacing: 2) {
-            if vm.mode == .fileSearch, vm.isBrowsingResults, showActions {
-                BarButton(action: { _ = core.fileSearchCoordinator.quickLookSelected() }) {
+            if showsQuickLookHint(showActions: showActions) {
+                BarButton(action: triggerQuickLook) {
                     HStack(spacing: metrics.spacing.sm) {
                         Text("Quick Look")
                             .font(metrics.typography.bar)
@@ -1579,7 +1666,7 @@ struct RootPaletteView: View {
         guard !screen.ownsVerticalKeys(at: selection(in: screen)) else { return .ignored }
         // Moving off a command takes its argument fields with it, so hand focus back first.
         if argumentFocused != nil { returnFocusToSearchField() }
-        if vm.mode == .fileSearch, !screen.rows.isEmpty {
+        if (vm.mode == .fileSearch || vm.mode == .privateVault), !screen.rows.isEmpty {
             vm.isBrowsingResults = true
         }
         guard let next = screen.move(delta, axis: .vertical, from: selection(in: screen)) else {

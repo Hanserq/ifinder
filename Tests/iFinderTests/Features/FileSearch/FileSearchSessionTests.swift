@@ -294,6 +294,124 @@ extension FileSearchSuite {
             #expect(await log.calls == ["report", "report [Images]"])
         }
 
+        @Test func wholeFolderPurgePreservesPrefixSharingSibling() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.resolvingSymlinksInPath()
+                .appending(path: "ifinder-purge-" + UUID().uuidString, directoryHint: .isDirectory)
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            let canonical = try #require(root.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath)
+            let canonicalRoot = URL(filePath: canonical, directoryHint: .isDirectory)
+            defer { try? fm.removeItem(at: root) }
+
+            let foo = root.appending(path: "foo", directoryHint: .isDirectory)
+            let sub = foo.appending(path: "sub", directoryHint: .isDirectory)
+            let fooBar = root.appending(path: "foo-bar", directoryHint: .isDirectory)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try fm.createDirectory(at: fooBar, withIntermediateDirectories: true)
+
+            let insideFile = foo.appending(path: "inside.txt")
+            let deepFile = sub.appending(path: "deep.txt")
+            let siblingFile = fooBar.appending(path: "sibling.txt")
+            try Data("sharedterm inside foo".utf8).write(to: insideFile)
+            try Data("sharedterm deep in foo".utf8).write(to: deepFile)
+            try Data("sharedterm inside foo-bar".utf8).write(to: siblingFile)
+
+            let combined = FileSearchPolicy(
+                scopes: [foo.path, fooBar.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+            let onlySibling = FileSearchPolicy(
+                scopes: [fooBar.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+            #expect(combined.allowsHistory(at: insideFile.path))
+            #expect(combined.allowsHistory(at: deepFile.path))
+            #expect(combined.allowsHistory(at: siblingFile.path))
+            #expect(!onlySibling.allowsHistory(at: foo.path))
+            #expect(!onlySibling.allowsHistory(at: insideFile.path))
+            #expect(!onlySibling.allowsHistory(at: deepFile.path))
+            #expect(onlySibling.allowsHistory(at: siblingFile.path))
+
+            let historyURL = root.appending(path: "recent.json")
+            let history = FileSearchHistoryStore(storageURL: historyURL)
+            history.restrict(to: combined)
+            for file in [foo, insideFile, deepFile, siblingFile] {
+                history.record(FileSearchResult(url: file, isDirectory: file == foo, homeDirectory: root))
+            }
+            history.removePrefix(path: foo.path + "/")
+            #expect(history.recent().map(\.id) == [siblingFile.path])
+            let reopened = FileSearchHistoryStore(storageURL: historyURL)
+            reopened.restrict(to: combined)
+            #expect(reopened.recent().map(\.id) == [siblingFile.path])
+
+            let cFoo = canonicalRoot.appending(path: "foo", directoryHint: .isDirectory)
+            let cSub = cFoo.appending(path: "sub", directoryHint: .isDirectory)
+            let cFooBar = canonicalRoot.appending(path: "foo-bar", directoryHint: .isDirectory)
+            let cInside = cFoo.appending(path: "inside.txt")
+            let cDeep = cSub.appending(path: "deep.txt")
+            let cSibling = cFooBar.appending(path: "sibling.txt")
+            let store = try ContentIndexStore(databaseURL: canonicalRoot.appending(path: "ContentIndex/content.sqlite"))
+            let insideID = try #require(ContentFileIdentity.read(at: cInside))
+            let deepID = try #require(ContentFileIdentity.read(at: cDeep))
+            let siblingID = try #require(ContentFileIdentity.read(at: cSibling))
+            try await store.replaceChunks(
+                path: cInside.path, identity: insideID, rootScope: cFoo.path,
+                policyFingerprint: combined.fingerprint, extractorVersion: ContentExtractor.version,
+                chunks: [ContentChunk(sourceKind: .text, text: "sharedterm inside foo")])
+            try await store.replaceChunks(
+                path: cDeep.path, identity: deepID, rootScope: cFoo.path,
+                policyFingerprint: combined.fingerprint, extractorVersion: ContentExtractor.version,
+                chunks: [ContentChunk(sourceKind: .text, text: "sharedterm deep in foo")])
+            try await store.replaceChunks(
+                path: cSibling.path, identity: siblingID, rootScope: cFooBar.path,
+                policyFingerprint: combined.fingerprint, extractorVersion: ContentExtractor.version,
+                chunks: [ContentChunk(sourceKind: .text, text: "sharedterm inside foo-bar")])
+
+            try await store.purgePathPrefix(cFoo.path + "//")
+            let stats = try await store.stats()
+            #expect(stats.indexedCount == 1)
+            #expect(stats.folderBytes[cFoo.path] == nil)
+            #expect(stats.folderBytes[cFooBar.path] == siblingID.byteSize)
+            #expect(try await store.search(query: "sharedterm", policy: combined).map(\.filePath) == [cSibling.path])
+            await store.deleteStore()
+        }
+
+        @Test func momentSelectionPreservesDistinctTimestamps() {
+            let home = URL(filePath: "/Users/test", directoryHint: .isDirectory)
+            var result = FileSearchResult(
+                url: home.appending(path: "trip.mp4"), isDirectory: false, homeDirectory: home)
+            let m1 = FileSearchResult.Moment(
+                startMS: 12_000, excerpt: "station sign", source: ContentSourceKind.videoOCR.displayLabel)
+            let m2 = FileSearchResult.Moment(
+                startMS: 3_000, excerpt: "ticket gate", source: ContentSourceKind.videoLabel.displayLabel)
+            let m3 = FileSearchResult.Moment(
+                startMS: 45_000, excerpt: "platform edge", source: ContentSourceKind.videoSemantic.displayLabel)
+            result.moment = m1
+            result.additionalMoments = [m2, m3]
+
+            let picked = result.selecting(m3)
+            #expect(picked.moment == m3)
+            #expect(picked.additionalMoments == [m2, m1])
+            #expect(picked.id == result.id)
+            #expect(result.moment == m1)
+
+            let repicked = picked.selecting(m2)
+            #expect(repicked.moment == m2)
+            #expect(repicked.additionalMoments == [m1, m3])
+
+            var pdfResult = FileSearchResult(
+                url: home.appending(path: "handbook.pdf"), isDirectory: false, homeDirectory: home)
+            let p2 = FileSearchResult.Moment(startMS: 0, excerpt: "intro", source: "PDF", pageNumber: 2)
+            let p5 = FileSearchResult.Moment(startMS: 0, excerpt: "summary", source: "PDF", pageNumber: 5)
+            pdfResult.moment = p2
+            pdfResult.additionalMoments = [p5]
+            let pickedP5 = pdfResult.selecting(p5)
+            #expect(pickedP5.moment == p5)
+            #expect(pickedP5.additionalMoments == [p2])
+
+            #expect(m2.timestamp == "00:03")
+            #expect(m1.timestamp == "00:12")
+            #expect(m3.timestamp == "00:45")
+            #expect(FileSearchResult.Moment(startMS: 3_661_000, excerpt: "hour").timestamp == "1:01:01")
+            #expect(FileSearchResult.Moment(startMS: -500, excerpt: "clamped").startMS == 0)
+        }
+
         private actor SearchLog {
             private var pauses: [String: PausedSearch]
             private var active = 0

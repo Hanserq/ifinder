@@ -39,7 +39,8 @@ enum SyncSettingScope {
         case .customWindowSizes, .windowLayouts, .windowRooms: .windowLayouts
         case .launcherShortcut, .hyperKey, .hyperKeyIncludesShift, .hyperKeyQuickPress,
             .hyperKeySecureInputCompatibility, .applications, .systemSettings, .systemActions,
-            .builtInCommands, .quicklinkCommands, .aiCommands, .quickActionCommands,
+            .systemActionCommands, .moodModes, .moodModeShortcuts, .extensionCommands, .builtInCommands, .quicklinkCommands,
+            .aiCommands, .quickActionCommands,
             .dictationShortcut, .fileSearchCommands, .notesCommands, .snippetsCommands,
             .navigationCommands, .windowShortcuts, .windowAliases, .windowManagementCommands,
             .clipboardCommands, .emojiCommands, .calendarCommands:

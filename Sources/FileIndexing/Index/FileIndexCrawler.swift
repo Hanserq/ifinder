@@ -40,6 +40,23 @@ public nonisolated enum FileIndexCrawler {
     }
 
     private static let bufferSize = 256 * 1024
+    private static let noIndexSuffix = ".noindex"
+    static let noIndexMarker = ".metadata_never_index"
+
+    static func isNoIndexDirectoryName(_ name: UnsafePointer<CChar>, length: Int) -> Bool {
+        let suffixLength = noIndexSuffix.utf8.count
+        guard length >= suffixLength else { return false }
+        return strncasecmp(name + (length - suffixLength), noIndexSuffix, suffixLength) == 0
+    }
+
+    static func isNoIndexDirectoryName(_ name: String) -> Bool {
+        name.utf8.count >= noIndexSuffix.utf8.count && name.lowercased().hasSuffix(noIndexSuffix)
+    }
+
+    static func hasNoIndexMarker(at folder: String) -> Bool {
+        var info = stat()
+        return lstat(path(folder, noIndexMarker), &info) == 0
+    }
 
     public typealias Root = (path: String, prior: Int8)
 
@@ -159,9 +176,16 @@ public nonisolated enum FileIndexCrawler {
         _ path: String, prior: Int8, policy: FileSearchPolicy,
         buffer: UnsafeMutableRawBufferPointer, into listing: inout Listing
     ) -> Bool {
+        let folderName = path.lastIndex(of: "/").map { String(path[path.index(after: $0)...]) } ?? path
+        if path != "/", isNoIndexDirectoryName(folderName) { return true }
         let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return false }
         defer { close(descriptor) }
+        // Spotlight's opt-out marker: treat the folder as empty without descending.
+        var markerInfo = stat()
+        if fstatat(descriptor, noIndexMarker, &markerInfo, AT_SYMLINK_NOFOLLOW) == 0 {
+            return true
+        }
         var request = request
         while true {
             let count = getattrlistbulk(descriptor, &request, buffer.baseAddress!, buffer.count, 0)
@@ -208,8 +232,10 @@ public nonisolated enum FileIndexCrawler {
             let status = field.loadUnaligned(as: UInt32.self)
             if status & UInt32(DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0 { return }
         }
+        let isDirectory = type == VDIR.rawValue
         let isHidden = name.pointee == 0x2E
         guard length > 0, length <= Int(UInt16.max), !isHidden || policy.includesHiddenFiles,
+            !(isDirectory && isNoIndexDirectoryName(name, length: length)),
             !policy.ignore.excludes(
                 name: name, length: length,
                 path: {

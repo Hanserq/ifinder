@@ -133,6 +133,38 @@ extension SettingsSuite {
             #expect(grouped.count == SettingsTab.allCases.count)
         }
 
+        @Test func sidebarGroupingMatchesRequestedLayout() {
+            let general = SettingsSection.general.tabs
+            #expect(general.contains(.general))
+            #expect(general.contains(.permissions))
+            #expect(general.contains(.about))
+
+            let linksAndCommands = SettingsSection.linksAndCommands.tabs
+            #expect(linksAndCommands.contains(.quicklinks))
+            #expect(linksAndCommands.contains(.commands))
+            #expect(linksAndCommands.contains(.notes))
+        }
+
+        @Test func sidebarIconsUseMonochromeLineArtSymbols() {
+            for tab in SettingsTab.allCases {
+                let name = tab.sidebarSystemImage
+                #expect(!name.isEmpty)
+                #expect(!name.hasSuffix(".fill"))
+                #expect(!name.hasSuffix(".inverse"))
+            }
+        }
+
+        @Test func darkSettingsSurfaceUsesPureBlackWithElevatedGrayCards() {
+            let dark = SettingsSurfaceStyle(
+                isDark: true, highContrast: false, reduceTransparency: false)
+            #expect(dark.detailBackgroundColor == .black)
+            #expect(dark.sidebarTintColor == .black)
+            #expect(dark.sidebarTintOpacity == 1)
+            #expect(!dark.usesTranslucentSidebar)
+            #expect(dark.cardFill != .black)
+            #expect(dark.controlFill != dark.cardFill)
+        }
+
         @Test func selectablePaneIDsAreUniqueAndDistinctFromGroupIDs() {
             let sections = Set(SettingsSection.allCases.map { AnyHashable($0.id) })
             let tabs = Set(SettingsTab.allCases.map { AnyHashable($0.id) })

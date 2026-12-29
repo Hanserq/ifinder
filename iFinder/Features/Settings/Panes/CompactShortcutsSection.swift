@@ -2,11 +2,15 @@ import SwiftUI
 
 struct CompactShortcutsSection: View {
     @Environment(AppSettings.self) private var settings
-    @Environment(AppIndex.self) private var appIndex
+    @Environment(MainAppLink.self) private var mainApp
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(LauncherGlassStyle.depthKey) private var depth = LauncherGlassStyle.defaultDepth
+
+    private func isCommandEnabled(_ command: CommandID) -> Bool {
+        !mainApp.status.hiddenCommands.contains(command)
+    }
 
     private var atLimit: Bool { settings.compactBarCommands.count >= CommandID.compactBarLimit }
 
@@ -78,7 +82,7 @@ struct CompactShortcutsSection: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.visible)
             .fixedSize()
-            if !appIndex.isCommandEnabled(command) {
+            if !isCommandEnabled(command) {
                 SettingsStatusBadge(title: String(localized: "Off"), tint: .secondary)
             }
             Spacer(minLength: Theme.Spacing.lg)
@@ -125,8 +129,8 @@ struct CompactShortcutsSection: View {
     private func options(
         _ commands: [CommandID], select: @escaping (CommandID) -> Void
     ) -> some View {
-        let off = commands.filter { !appIndex.isCommandEnabled($0) }
-        ForEach(commands.filter(appIndex.isCommandEnabled), id: \.self) { command in
+        let off = commands.filter { !isCommandEnabled($0) }
+        ForEach(commands.filter(isCommandEnabled), id: \.self) { command in
             Button {
                 select(command)
             } label: {

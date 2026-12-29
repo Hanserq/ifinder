@@ -26,10 +26,15 @@ final class PaletteState {
     }
     /// The screens below `mode`, innermost last: a summon starts a new one, navigating pushes on.
     private(set) var backStack: [PaletteFrame] = []
+    // An explicit hotkey may open a tool hidden from ordinary search. The exception
+    // expires as soon as the user leaves its prefix or starts another presentation.
+    var invokedTool: CommandID?
     var query: String = "" {
         didSet {
             restoredRow = nil
             if oldValue != query {
+                if let tool = invokedTool, let prefix = tool.launcherSeed,
+                    !query.lowercased().hasPrefix(prefix) { invokedTool = nil }
                 queryGeneration &+= 1
                 clearExtensionArguments()
             }
@@ -156,6 +161,7 @@ final class PaletteState {
     }
 
     func prepare(mode: PaletteMode) {
+        invokedTool = nil
         resetVaultNavigation()
         isPoppedToRoot = !isVisible && mode == .launcher
         selectedWidget = nil
@@ -333,5 +339,16 @@ final class PaletteState {
         guard hoverHighlightArmed else { return }
         hoverHighlightArmed = false
         hoverDisarmToken = UUID()
+    }
+}
+
+extension CommandID {
+    var launcherSeed: String? {
+        switch self {
+        case .openPortManager: "port "
+        case .openMediaActions: "img "
+        case .openOfflineTranslate: "tr "
+        default: nil
+        }
     }
 }

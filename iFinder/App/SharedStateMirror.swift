@@ -39,24 +39,36 @@ final class SharedStateMirror {
 
     private let defaultsMirror: SharedDefaultsMirror
     private let send: (SharedChange) -> Void
-    private let domains: [SharedDomain: Domain]
+    private var domains: [SharedDomain: Domain] = [:]
+    private let makeDomain: (SharedDomain) -> Domain
+    private let initialDomains: [SharedDomain]
     /// Bumped before a peer's change is re-read, so the stale observer it trips stays quiet.
     private var generations: [SharedDomain: Int] = [:]
 
     init(
-        domain: (SharedDomain) -> Domain, reloadDefaults: @escaping () -> Void,
+        role: ProcessRole = .current,
+        domain: @escaping (SharedDomain) -> Domain, reloadDefaults: @escaping () -> Void,
         send: @escaping (SharedChange) -> Void
     ) {
-        domains = Dictionary(uniqueKeysWithValues: SharedDomain.allCases.map { ($0, domain($0)) })
+        makeDomain = domain
+        initialDomains = role == .main ? SharedDomain.allCases : [.launchAtLogin]
         self.send = send
         defaultsMirror = SharedDefaultsMirror(
-            role: .current, defaults: .standard, domainName: Bundle.main.bundleIdentifier ?? "",
+            role: role, defaults: .standard, domainName: Bundle.main.bundleIdentifier ?? "",
             reload: reloadDefaults, send: send)
     }
 
     func start() {
         defaultsMirror.start()
-        for domain in domains.keys { watch(domain) }
+        for domain in initialDomains { subscribe(domain) }
+    }
+
+    /// The child reads a store from disk when a pane first needs it. Until then a change
+    /// requires no work, and in particular must never open an unused database.
+    func subscribe(_ domain: SharedDomain) {
+        guard domains[domain] == nil else { return }
+        domains[domain] = makeDomain(domain)
+        watch(domain)
     }
 
     func apply(_ change: SharedChange) {
@@ -64,6 +76,7 @@ final class SharedStateMirror {
         case .defaultsEdit(let edit): defaultsMirror.apply(edit)
         case .defaultsState(let state): defaultsMirror.apply(state)
         case .domain(let domain):
+            guard domains[domain] != nil else { return }
             generations[domain, default: 0] += 1
             domains[domain]?.reload()
             watch(domain)

@@ -3,9 +3,15 @@ import SwiftUI
 
 private final class AppWindow: NSWindow {
     var closesOnEscape = false
+    var onKeyDown: ((NSEvent) -> Bool)?
 
     override func cancelOperation(_ sender: Any?) {
         if closesOnEscape { close() } else { super.cancelOperation(sender) }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
     }
 }
 
@@ -19,15 +25,27 @@ final class AppWindowController: NSObject, NSWindowDelegate {
     private let autosaveName: String?
     private let activation: ActivationPolicy?
     private let closesOnEscape: Bool
+    private let windowLevel: NSWindow.Level?
+    private let collectionBehavior: NSWindow.CollectionBehavior?
+    private let activatesIgnoringOtherApps: Bool
+    private let onResignKey: (() -> Void)?
+    private let onKeyDown: ((NSEvent) -> Bool)?
     private let onClose: (() -> Void)?
     private var window: NSWindow?
     /// Rebuilt with the window, so a chrome's state never outlives the window it decorated.
     private var chrome: WindowChrome?
 
+    var nsWindow: NSWindow? { window }
+
     /// The opening size is also the resize floor unless a smaller `minimumSize` is named.
     init(
         title: String, contentSize: CGSize, minimumSize: CGSize? = nil, resizable: Bool = false,
         autosaveName: String? = nil, activation: ActivationPolicy?, closesOnEscape: Bool = false,
+        windowLevel: NSWindow.Level? = nil,
+        collectionBehavior: NSWindow.CollectionBehavior? = nil,
+        activatesIgnoringOtherApps: Bool = false,
+        onResignKey: (() -> Void)? = nil,
+        onKeyDown: ((NSEvent) -> Bool)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.title = title
@@ -37,6 +55,11 @@ final class AppWindowController: NSObject, NSWindowDelegate {
         self.autosaveName = autosaveName
         self.activation = activation
         self.closesOnEscape = closesOnEscape
+        self.windowLevel = windowLevel
+        self.collectionBehavior = collectionBehavior
+        self.activatesIgnoringOtherApps = activatesIgnoringOtherApps
+        self.onResignKey = onResignKey
+        self.onKeyDown = onKeyDown
         self.onClose = onClose
     }
 
@@ -108,6 +131,10 @@ final class AppWindowController: NSObject, NSWindowDelegate {
         onClose?()
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        onResignKey?()
+    }
+
     // MARK: - Private
 
     private func makeWindow(content: NSViewController, chrome: WindowChrome?) -> NSWindow {
@@ -121,6 +148,9 @@ final class AppWindowController: NSObject, NSWindowDelegate {
         )
         window.title = title
         window.closesOnEscape = closesOnEscape
+        window.onKeyDown = onKeyDown
+        if let windowLevel { window.level = windowLevel }
+        if let collectionBehavior { window.collectionBehavior = collectionBehavior }
         // Edge-to-edge under a transparent titlebar, so it reads as one surface.
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -148,11 +178,20 @@ final class AppWindowController: NSObject, NSWindowDelegate {
 
     private func raise(_ window: NSWindow) {
         if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        if activatesIgnoringOtherApps {
+            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+        }
         // `NSApp.activate` is async, so re-assert next turn — never onto a window closed since.
         DispatchQueue.main.async { [weak self, weak window] in
             guard let window, self?.window === window else { return }
+            if self?.activatesIgnoringOtherApps == true {
+                window.orderFrontRegardless()
+            }
             window.makeKeyAndOrderFront(nil)
         }
     }

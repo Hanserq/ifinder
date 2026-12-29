@@ -33,6 +33,11 @@ final class ThumbnailCache: @unchecked Sendable {
     }
 
     /// Frees the large bitmaps on dismiss; row tiles stay warm for a re-open.
+    func purgeAll() {
+        rows.removeAllObjects()
+        previews.removeAllObjects()
+    }
+
     func purgePreviews() {
         previews.removeAllObjects()
     }

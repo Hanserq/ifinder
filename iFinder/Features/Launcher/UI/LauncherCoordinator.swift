@@ -218,6 +218,34 @@ final class LauncherCoordinator {
         case .openCamera:
             dismissPalette()
             Task { await core.cameraCoordinator.show() }
+        case .captureScreenText:
+            let previous = windowController.previousApp
+            dismissPalette()
+            core.screenOCROverlay.beginCapture(initialMode: .auto, previousApp: previous)
+        case .cycleBluetoothAudio:
+            dismissPalette()
+            core.bluetoothSwitcher.cycleNextDevice(audioOnly: true)
+        case .toggleTimer:
+            dismissPalette()
+            core.timer.toggleQuickTimer()
+        case .startStopwatch:
+            dismissPalette()
+            core.timer.startStopwatch(label: nil)
+        case .openPortManager:
+            paletteCoordinator.togglePalette(mode: .launcher, seeding: "port ")
+            core.palette.invokedTool = .openPortManager
+        case .openMediaActions:
+            paletteCoordinator.togglePalette(mode: .launcher, seeding: "img ")
+            core.palette.invokedTool = .openMediaActions
+        case .openOfflineTranslate:
+            paletteCoordinator.togglePalette(mode: .launcher, seeding: "tr ")
+            core.palette.invokedTool = .openOfflineTranslate
+        case .cycleMoodMode:
+            dismissPalette()
+            Task { _ = await core.moodModes.cycleNextMode() }
+        case .restoreMoodMode:
+            dismissPalette()
+            Task { await core.moodModes.restore() }
         case .define:
             core.dictionaryCoordinator.show()
         case .openInBrowser, .runShellCommand:

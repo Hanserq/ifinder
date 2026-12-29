@@ -10,6 +10,8 @@ final class AliasStore {
     private(set) var aliases: [String: String]
     /// AppIndex includes this in its result key, invalidating a ranking when an alias changes.
     private(set) var revision = 0
+    @ObservationIgnored private var owners: [String: [String]] = [:]
+    @ObservationIgnored private var ownersRevision: Int?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -29,6 +31,37 @@ final class AliasStore {
     }
 
     func alias(for entryKey: String) -> String? { aliases[entryKey] }
+
+    private static func lookupKey(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: .caseInsensitive, locale: nil)
+    }
+
+    /// A table may display hundreds of fields. Build the reverse index once per edit,
+    /// retaining every owner so a shared alias can still name the other item.
+    func conflictingOwner(for alias: String, excluding entryKey: String? = nil) -> String? {
+        let normalized = Self.lookupKey(alias)
+        guard !normalized.isEmpty else { return nil }
+        if ownersRevision != revision {
+            owners.removeAll(keepingCapacity: true)
+            for (key, value) in aliases {
+                owners[Self.lookupKey(value), default: []].append(key)
+            }
+            ownersRevision = revision
+        }
+        return owners[normalized]?.lazy.filter { $0 != entryKey }.min()
+    }
+
+    /// A cell may change rows or receive a backup import during an edit.
+    struct Edit: Equatable {
+        let key: String
+        let original: String?
+    }
+
+    func commit(_ text: String, editing edit: Edit) {
+        guard alias(for: edit.key) == edit.original else { return }
+        setAlias(text, for: edit.key)
+    }
 
     /// Stored as typed — trimming here would eat the space mid-word — but blank still means none.
     func setAlias(_ alias: String, for entryKey: String) {

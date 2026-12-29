@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SettingsDetailView: View {
+    @Environment(AppCore.self) private var core
     @Environment(SettingsNavigationState.self) private var navigation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -39,6 +40,7 @@ struct SettingsDetailView: View {
                 case .about: AboutView()
                 }
             }
+            .settingsPaneEnvironment(core: core, tab: navigation.tab)
             .id(navigation.tab)
             .transition(shouldAnimate ? .opacity : .identity)
             .frame(maxWidth: .infinity, maxHeight: .infinity)

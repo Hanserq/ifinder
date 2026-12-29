@@ -1,10 +1,10 @@
 import Foundation
 
 /// A batch is a virtual folder. Each member keeps its own restore path, even when names collide.
-struct VaultListing {
+struct VaultListing: Codable, Sendable {
     typealias Item = PrivateVaultService.Item
 
-    struct Batch: Identifiable {
+    struct Batch: Identifiable, Codable, Sendable {
         let name: String
         let count: Int
         let byteSize: Int64
@@ -17,6 +17,11 @@ struct VaultListing {
 
     let batches: [Batch]
     let items: [Item]
+
+    init(batches: [Batch] = [], items: [Item] = []) {
+        self.batches = batches
+        self.items = items
+    }
 
     init(status: PrivateVaultService.Status, batchFolder: String?, query: String) {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -42,8 +47,8 @@ struct VaultListing {
         }
     }
 
-    struct Child: Identifiable {
-        enum Kind {
+    struct Child: Identifiable, Codable, Sendable {
+        enum Kind: Codable, Sendable {
             case subfolder(String)
             case file(PrivateVaultService.DirectoryEntry)
         }

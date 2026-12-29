@@ -17,6 +17,15 @@ enum CommandID: String, CaseIterable, Codable, Sendable {
     case switchWindows = "command:switch-windows"
     case switchWindowsBackwards = "command:switch-windows-backwards"
     case openCamera = "command:open-camera"
+    case captureScreenText = "command:capture-screen-text"
+    case cycleBluetoothAudio = "command:cycle-bluetooth-audio"
+    case toggleTimer = "command:toggle-timer"
+    case startStopwatch = "command:start-stopwatch"
+    case openPortManager = "command:open-port-manager"
+    case openMediaActions = "command:open-media-actions"
+    case openOfflineTranslate = "command:open-offline-translate"
+    case cycleMoodMode = "command:cycle-mood-mode"
+    case restoreMoodMode = "command:restore-mood-mode"
     case openInBrowser = "command:open-in-browser"
     case runShellCommand = "command:run-shell-command"
     case createCustomCommand = "command:create-custom-command"
@@ -93,6 +102,15 @@ enum CommandID: String, CaseIterable, Codable, Sendable {
         case .switchWindows: return "Switch Windows"
         case .switchWindowsBackwards: return "Switch Windows Backwards"
         case .openCamera: return "Open Camera"
+        case .captureScreenText: return "Screen OCR"
+        case .cycleBluetoothAudio: return "Bluetooth & AirPods Switcher"
+        case .toggleTimer: return "Timer / Pomodoro"
+        case .startStopwatch: return "Stopwatch"
+        case .openPortManager: return "Port Manager / Kill Port"
+        case .openMediaActions: return "Local Image & PDF Actions"
+        case .openOfflineTranslate: return "Offline Translate"
+        case .cycleMoodMode: return "Cycle Mood Mode"
+        case .restoreMoodMode: return "Restore Mood Mode"
         case .openInBrowser: return "Open in Browser"
         case .runShellCommand: return "Run Shell Command"
         case .createCustomCommand: return "Create Custom Command"
@@ -144,6 +162,15 @@ enum CommandID: String, CaseIterable, Codable, Sendable {
         case .searchMenuItems: return "menubar.rectangle"
         case .switchWindows, .switchWindowsBackwards: return "macwindow.on.rectangle"
         case .openCamera: return "camera.fill"
+        case .captureScreenText: return "text.viewfinder"
+        case .cycleBluetoothAudio: return "airpodspro"
+        case .toggleTimer: return "timer"
+        case .startStopwatch: return "stopwatch.fill"
+        case .openPortManager: return "network"
+        case .openMediaActions: return "photo.on.rectangle.angled"
+        case .openOfflineTranslate: return "translate"
+        case .cycleMoodMode: return "shield.lefthalf.filled"
+        case .restoreMoodMode: return "arrow.uturn.backward.circle"
         case .openInBrowser: return "globe"
         case .runShellCommand, .createCustomCommand, .searchCustomCommands: return "terminal.fill"
         case .define: return "book.closed.fill"
@@ -180,18 +207,20 @@ enum CommandID: String, CaseIterable, Codable, Sendable {
     var tint: IconTint {
         switch self {
         case .manageWidgets: return SettingsTab.widgets.tint
-        case .quickAI, .aiChat: return .purple
-        case .fixGrammar, .rewrite, .translate, .summarize, .clipboardHistory, .pasteSequentially:
+        case .quickAI, .aiChat, .openMediaActions: return .purple
+        case .fixGrammar, .rewrite, .translate, .summarize, .clipboardHistory, .pasteSequentially,
+            .cycleMoodMode:
             return .indigo
         case .calculatorHistory: return .green
-        case .searchEmoji: return .orange
+        case .searchEmoji, .toggleTimer, .openPortManager: return .orange
         case .searchFiles, .openInBrowser, .createQuicklink, .searchQuicklinks, .importQuicklinks,
-            .exportQuicklinks:
+            .exportQuicklinks, .captureScreenText, .cycleBluetoothAudio, .startStopwatch,
+            .openOfflineTranslate:
             return .blue
         case .searchMenuItems, .switchWindows, .switchWindowsBackwards, .runShellCommand,
             .createCustomCommand, .searchCustomCommands:
             return .graphite
-        case .openCamera, .settings, .about: return .gray
+        case .openCamera, .settings, .about, .restoreMoodMode: return .gray
         case .define, .searchSnippets, .createSnippet: return .brown
         case .joinNextMeeting, .mySchedule, .createEvent, .copyMeetingLink, .openInCalendar, .quit:
             return .red

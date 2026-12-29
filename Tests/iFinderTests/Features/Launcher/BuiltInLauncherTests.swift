@@ -416,4 +416,79 @@ struct BuiltInLauncherTests {
         tools.reset()
         #expect(tools.entries(for: "uuid")[0].subtitle?.contains("12345678") == false)
     }
+
+    @Test func whatsAppDraftParsesEncodesAndRejectsUnsafeOrOrdinaryQueries() throws {
+        let tools = LauncherUtilitiesService()
+
+        // Valid message-only drafts (`wa ` and `whatsapp `).
+        let simple = try #require(LauncherUtilitiesService.parseWhatsAppQuery("wa hello"))
+        #expect(simple.phone == nil)
+        #expect(simple.message == "hello")
+        #expect(simple.url.absoluteString == "whatsapp://send?text=hello")
+
+        let named = try #require(LauncherUtilitiesService.parseWhatsAppQuery("whatsapp hi there"))
+        #expect(named.phone == nil)
+        #expect(named.url.absoluteString == "whatsapp://send?text=hi%20there")
+
+        let cased = try #require(LauncherUtilitiesService.parseWhatsAppQuery("WA Hello"))
+        #expect(cased.url.absoluteString == "whatsapp://send?text=Hello")
+
+        // Valid phone + message draft.
+        let withPhone = try #require(
+            LauncherUtilitiesService.parseWhatsAppQuery("wa +15551234567 hello world"))
+        #expect(withPhone.phone == "15551234567")
+        #expect(withPhone.message == "hello world")
+        #expect(withPhone.url.absoluteString == "whatsapp://send?phone=15551234567&text=hello%20world")
+
+        // RFC 3986 special characters are percent-encoded without breaking query boundaries.
+        let special = try #require(
+            LauncherUtilitiesService.parseWhatsAppQuery("wa a&b=c?d#e+f"))
+        #expect(special.url.absoluteString == "whatsapp://send?text=a%26b%3Dc%3Fd%23e%2Bf")
+        #expect(LauncherUtilitiesService.whatsAppMessage(from: special.url) == "a&b=c?d#e+f")
+        let specialComponents = try #require(URLComponents(url: special.url, resolvingAgainstBaseURL: false))
+        #expect(specialComponents.queryItems?.count == 1)
+        #expect(specialComponents.queryItems?.first?.name == "text")
+
+        // Entry metadata is explicitly draft-only and never claims to send.
+        let rows = tools.entries(for: "wa +15551234567 hello world")
+        #expect(rows.count == 1)
+        #expect(rows[0].id == LauncherUtilitiesService.whatsappDraftID)
+        #expect(rows[0].url == withPhone.url)
+        #expect(rows[0].name == "Draft WhatsApp to +15551234567")
+        #expect(rows[0].subtitle?.contains("Open draft in WhatsApp") == true)
+        #expect(tools.actionTitle(for: rows[0]) == "Open Draft")
+        #expect(LauncherUtilitiesService.matches("wa hello"))
+        #expect(LauncherUtilitiesService.matches("whatsapp hi there"))
+
+        // Exact 2000-byte boundary succeeds; 2001 bytes (ASCII or multi-byte UTF-8) fails.
+        let exactLimit = String(repeating: "a", count: LauncherUtilitiesService.maxWhatsAppMessageBytes)
+        #expect(LauncherUtilitiesService.parseWhatsAppQuery("wa " + exactLimit) != nil)
+        let overASCII = String(repeating: "a", count: LauncherUtilitiesService.maxWhatsAppMessageBytes + 1)
+        let overUTF8 = String(repeating: "é", count: 1_001)
+        #expect(LauncherUtilitiesService.parseWhatsAppQuery("wa " + overASCII) == nil)
+        #expect(LauncherUtilitiesService.parseWhatsAppQuery("wa " + overUTF8) == nil)
+
+        // Ordinary words, bare prefixes, malformed phones, missing message, and control bytes are rejected.
+        for rejected in [
+            "wallet", "wallpaper", "watch", "water", "whatsapp", "whatsapp   ",
+            "wa", "wa   ", "wa\thello",
+            "wa +123456 hi", "wa +1234567890123456 hi", "wa +1555abc hi",
+            "wa +1555-123-4567 hi", "wa +15551234567", "wa +15551234567   ",
+            "wa +123&phone=999 hi", "wa hi\u{0000}there"
+        ] {
+            #expect(LauncherUtilitiesService.parseWhatsAppQuery(rejected) == nil)
+            #expect(!LauncherUtilitiesService.matches(rejected))
+            #expect(tools.entries(for: rejected).isEmpty)
+        }
+
+        // Unsafe URL schemes are rejected by the guard.
+        #expect(!LauncherUtilitiesService.isSafeWhatsAppURL(try #require(URL(string: "https://example.com"))))
+        #expect(!LauncherUtilitiesService.isSafeWhatsAppURL(try #require(URL(string: "javascript:alert(1)"))))
+        #expect(!LauncherUtilitiesService.isSafeWhatsAppURL(try #require(URL(string: "whatsapp://open?text=hi"))))
+
+        // Calling update runs strictly offline (no network tasks started).
+        tools.update(query: "wa hello", enabled: true)
+        #expect(tools.publicIP == nil)
+        #expect(tools.brewResults.isEmpty)
+    }
 }

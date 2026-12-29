@@ -223,6 +223,7 @@ enum BackupActions {
         if settings.windowLayouts + settings.windowRooms + settings.customWindowSizes > 0 {
             setup.insert(.pane(.windowManagement))
         }
+        if settings.moodModes > 0 { setup.insert(.pane(.systemActions)) }
 
         var skipped = summary.problems.map { BackupReport.Skipped(reason: $0) }
         let shortcuts = summary.skippedShortcuts
@@ -304,6 +305,7 @@ enum BackupActions {
         if s.customWindowSizes > 0 {
             parts.append(String(localized: "\(s.customWindowSizes) custom window sizes"))
         }
+        if s.moodModes > 0 { parts.append(String(localized: "\(s.moodModes) mood modes")) }
         guard !parts.isEmpty else { return nil }
         return String(localized: "Applied \(parts.formatted(.list(type: .and))).")
     }

@@ -22,7 +22,9 @@ final class SettingsWindowController {
     func show(_ request: SettingsRequest) {
         let isOpen = window.focus()
         let current = isOpen ? navigation : nil
-        let navigation = current ?? SettingsNavigationState(tab: request.tab ?? .general)
+        let navigation = current ?? SettingsNavigationState(tab: request.tab ?? .general) {
+            [weak session = core.settingsSession] tab in session?.select(tab)
+        }
         switch request.handoff {
         case .backupReport(let report): navigation.importReport = report
         case .editWindowLayout(let edit): core.pendingWindowLayoutEdit = edit

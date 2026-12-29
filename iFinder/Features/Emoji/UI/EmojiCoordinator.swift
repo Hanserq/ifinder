@@ -24,9 +24,7 @@ final class EmojiCoordinator {
 
     func applyEnabled() {
         appIndex.setCommandsVisible([.searchEmoji], settings.emojiEnabled)
-        if settings.emojiEnabled {
-            index.start(languages: SystemLanguages.preferred)
-        } else {
+        if !settings.emojiEnabled {
             palette.removeScreen(.emoji)
             index.stop()
         }

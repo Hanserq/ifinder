@@ -1,7 +1,10 @@
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 @testable import iFinder
 
@@ -22,6 +25,110 @@ struct PrivateVaultTests {
             .appending(path: "ifinder-vault-tests-\(name)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    @MainActor
+    @Test("The Settings proxy never initializes the vault, locks it or clears its files")
+    func inertSettingsProxy() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = MemoryKeyBackend()
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+        let proxy = PrivateVaultService(vaultDirectory: vaultDir, keyBackend: backend, isProxy: true)
+        #expect(!(await proxy.unlock()))
+        #expect(!proxy.unlockWithRecoveryCode("invalid"))
+        proxy.lock()
+        #expect(backend.storedKey == nil)
+        #expect(!FileManager.default.fileExists(atPath: vaultDir.path))
+    }
+
+    @MainActor
+    @Test("Initialization and recovery contend on the same lock before touching the key backend")
+    func serializedInitializationAndRecovery() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = MemoryKeyBackend()
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+        let service = PrivateVaultService(vaultDirectory: vaultDir, keyBackend: backend, observeSleep: false)
+        let fd = Darwin.open(vaultDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        #expect(!(await service.unlock()))
+        #expect(backend.storedKey == nil)
+        #expect(!FileManager.default.fileExists(atPath: vaultDir.appending(path: "vault.meta.json").path))
+        try #require(flock(fd, LOCK_UN) == 0)
+        try #require(await service.unlock())
+        let code = try #require(service.status.pendingRecoveryCode)
+        let key = try #require(backend.storedKey)
+        service.lock()
+        backend.storedKey = nil
+        try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        #expect(!service.unlockWithRecoveryCode(code))
+        #expect(backend.storedKey == nil)
+        try #require(flock(fd, LOCK_UN) == 0)
+        try #require(service.unlockWithRecoveryCode(code))
+        #expect(backend.storedKey == key)
+    }
+
+    @MainActor
+    @Test("A post-rename sync failure keeps both the source and the published encrypted copy")
+    func catalogSyncFailurePreservesBothCopies() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = PrivateVaultService(
+            vaultDirectory: root.appending(path: "vault"), keyBackend: MemoryKeyBackend(), observeSleep: false)
+        try #require(await service.unlock())
+        let file = root.appending(path: "fixture")
+        try Data([1]).write(to: file)
+        try #require(service.addFile(from: file, moveOriginal: false))
+        try Data([2]).write(to: file)
+        service.synchronizeCatalog = { _ in -1 }
+        #expect(!service.addFile(from: file, moveOriginal: true))
+        #expect(!service.status.isUnlocked)
+        #expect(try Data(contentsOf: file) == Data([2]))
+        service.synchronizeCatalog = { Darwin.fsync($0) }
+        try #require(await service.unlock())
+        try #require(service.status.items.count == 2)
+        try #require(service.restore(id: service.status.items[0].id))
+        #expect(try Data(contentsOf: root.appending(path: "fixture (restored)")) == Data([2]))
+    }
+
+    @MainActor
+    @Test("Quick Look follows its vault and rejects stale IDs, while explicit Open survives launcher hide")
+    func previewScopeFollowsVault() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = PrivateVaultService(
+            vaultDirectory: root.appending(path: "vault"), keyBackend: MemoryKeyBackend(), observeSleep: false)
+        try #require(await service.unlock(fromLauncher: true))
+        let file = root.appending(path: "fixture.png")
+        try makeTinyPNGData().write(to: file)
+        try #require(service.addFile(from: file, moveOriginal: true, targetVault: .hidden))
+        service.revealHiddenVault()
+        service.enterHiddenVault()
+        let id = try #require(service.status.items.first?.id)
+        var opens = 0
+        var dismissals = 0
+        service.onOpenViewer = { _, _, _, _ in opens += 1 }
+        service.onDismissPreview = { dismissals += 1 }
+        service.open(id: id, preview: true)
+        service.exitHiddenVault()
+        #expect(dismissals == 1)
+        service.open(id: id, preview: true)
+        #expect(opens == 1)
+        #expect(await service.generateThumbnail(itemID: id, maxPixel: 96) == nil)
+        service.enterHiddenVault()
+        service.open(id: id, preview: true)
+        service.lockFromLauncher()
+        #expect(dismissals == 2)
+        try #require(await service.unlock(fromLauncher: true))
+        service.revealHiddenVault()
+        service.enterHiddenVault()
+        service.open(id: id)
+        service.lockFromLauncher()
+        #expect(opens == 3)
+        #expect(dismissals == 2)
     }
 
     @Test("Chunked AES-GCM round-trips empty, small, and multi-chunk files")
@@ -711,7 +818,7 @@ struct PrivateVaultTests {
     }
 
     @MainActor
-    @Test("Interrupted source removal keeps encrypted copy, skips vault callback, and reports clearly")
+    @Test("Interrupted source removal keeps encrypted copy, purges the prefix, and reports clearly")
     func interruptedSourceRemovalReporting() async throws {
         let root = try makeTempDir()
         let fm = FileManager.default
@@ -739,9 +846,10 @@ struct PrivateVaultTests {
         try #require(await service.unlock())
 
         #expect(!service.addFile(from: folder, moveOriginal: true))
-        #expect(vaultedPaths.isEmpty)
+        #expect(vaultedPaths == [fileA.standardizedFileURL.path])
         #expect(service.status.items.count == 1)
         #expect(service.status.lastError?.hasPrefix("Saved an encrypted copy.") == true)
+        #expect(service.status.lastError?.contains("1 removed, 3 remaining") == true)
         #expect(service.status.lastError?.contains("may still be visible") == true)
         #expect(service.status.lastError?.contains("Permission was denied") == true)
         #expect(try Data(contentsOf: fileB) == payloadB)
@@ -832,5 +940,405 @@ struct PrivateVaultTests {
         // Once unlocked and uncontended, restore completes cleanly.
         try #require(service.restore(id: item.id))
         #expect(try Data(contentsOf: clip) == Data("synthetic-mp4-header-bytes".utf8))
+    }
+
+    @Test("Batch folder normalization rejects traversal, separators, control chars, and >255 UTF-8 bytes")
+    func batchFolderNormalizationGuards() throws {
+        #expect(try PrivateVaultService.normalizedBatchFolder(nil) == nil)
+        #expect(try PrivateVaultService.normalizedBatchFolder("") == nil)
+        #expect(try PrivateVaultService.normalizedBatchFolder("   \t\n  ") == nil)
+        #expect(try PrivateVaultService.normalizedBatchFolder(" 27 December ") == "27 December")
+
+        let nfc = "caf\u{00E9}"
+        let nfd = "cafe\u{0301}"
+        #expect(try PrivateVaultService.normalizedBatchFolder(nfc) == nfc)
+        #expect(try PrivateVaultService.normalizedBatchFolder(nfd) == nfc)
+        #expect(try PrivateVaultService.normalizedBatchFolder(String(repeating: "a", count: 255))?.utf8.count == 255)
+
+        let invalidNames = [
+            "a/b",
+            ".",
+            "..",
+            "bad\nname",
+            "bad\u{07}name",
+            "bad\0name",
+            String(repeating: "a", count: 256),
+            String(repeating: "\u{00E9}", count: 128), // 128 chars == 256 UTF-8 bytes
+        ]
+        for name in invalidNames {
+            #expect(throws: (any Error).self) {
+                _ = try PrivateVaultService.normalizedBatchFolder(name)
+            }
+        }
+    }
+
+    @MainActor
+    @Test("Wrong recovery code keeps needsRecoveryCode set and vault header untouched")
+    func wrongRecoveryCodePreservesHeaderAndNeedsRecoveryState() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+        let backend = MemoryKeyBackend()
+        let service = PrivateVaultService(vaultDirectory: vaultDir, keyBackend: backend, observeSleep: false)
+
+        try #require(await service.unlock(fromLauncher: true))
+        let validCode = try #require(service.status.pendingRecoveryCode)
+        let file = root.appending(path: "recover-me.txt")
+        let payload = Data("recovery-fixture-bytes".utf8)
+        try payload.write(to: file)
+        try #require(service.addFile(from: file, moveOriginal: true))
+
+        let metaURL = vaultDir.appending(path: "vault.meta.json")
+        let metaBefore = try Data(contentsOf: metaURL)
+        service.lock()
+        backend.storedKey = nil
+
+        #expect(!(await service.unlock()))
+        #expect(service.status.needsRecoveryCode)
+        #expect(!service.status.isUnlocked)
+
+        for badCode in ["WRONG-CODE-0000", ""] {
+            #expect(!service.unlockWithRecoveryCode(badCode))
+            #expect(!service.status.isUnlocked)
+            #expect(service.status.needsRecoveryCode)
+            #expect(service.status.lastError != nil)
+            #expect(try Data(contentsOf: metaURL) == metaBefore)
+        }
+
+        try #require(service.unlockWithRecoveryCode(validCode))
+        #expect(service.status.isUnlocked)
+        #expect(!service.status.needsRecoveryCode)
+        let item = try #require(service.status.items.first)
+        try #require(service.restore(id: item.id))
+        #expect(try Data(contentsOf: file) == payload)
+    }
+
+    private func makeTinyPNGData() throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(red: 0.1, green: 0.4, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        let cgImage = try #require(ctx.makeImage())
+        let data = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(
+            data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        try #require(CGImageDestinationFinalize(dest))
+        return data as Data
+    }
+
+    @MainActor
+    @Test("Thumbnails respect lock state, cancel on relock, and leave zero plaintext in vault")
+    func thumbnailRespectsLockAndLeavesNoPlaintext() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+        let service = PrivateVaultService(
+            vaultDirectory: vaultDir, keyBackend: MemoryKeyBackend(), observeSleep: false)
+        try #require(await service.unlock())
+
+        let photo = root.appending(path: "sample.png")
+        try makeTinyPNGData().write(to: photo)
+        try #require(service.addFile(from: photo, moveOriginal: true))
+
+        let folder = root.appending(path: "Album", directoryHint: .isDirectory)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("inside".utf8).write(to: folder.appending(path: "note.txt"))
+        try #require(service.addFile(from: folder, moveOriginal: true))
+
+        let photoItem = try #require(service.status.items.first { $0.originalName == "sample.png" })
+        let folderItem = try #require(service.status.items.first { $0.originalName == "Album" })
+
+        #expect(await service.generateThumbnail(itemID: photoItem.id, maxPixel: 64) != nil)
+        #expect(await service.generateThumbnail(itemID: folderItem.id, maxPixel: 64) == nil)
+
+        // Start duplicate thumbnail tasks, wait on an explicit barrier until decode is in flight,
+        // confirm dedup runs decode once, then lock(closingViewer: true) so none may publish afterward.
+        actor DecodeGate {
+            var decodeCount = 0
+            private var entered = false
+            private var enterWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+            private var released = false
+
+            func enter() async {
+                decodeCount += 1
+                entered = true
+                enterWaiter?.resume()
+                enterWaiter = nil
+                if released { return }
+                await withCheckedContinuation { continuation in
+                    releaseWaiter = continuation
+                }
+            }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { continuation in
+                    enterWaiter = continuation
+                }
+            }
+
+            func release() {
+                released = true
+                releaseWaiter?.resume()
+                releaseWaiter = nil
+            }
+        }
+        let gate = DecodeGate()
+        service.beforeThumbnailDecode = { await gate.enter() }
+        let pending = (0..<4).map { _ in
+            Task { @MainActor in
+                await service.generateThumbnail(itemID: photoItem.id, maxPixel: 64)
+            }
+        }
+        await gate.waitUntilEntered()
+        #expect(await gate.decodeCount == 1)
+        service.lock(closingViewer: true)
+        await gate.release()
+        service.beforeThumbnailDecode = nil
+        for task in pending {
+            #expect(await task.value == nil)
+        }
+        #expect(await service.generateThumbnail(itemID: photoItem.id, maxPixel: 64) == nil)
+
+        // Vault and .tmp contain only opaque metadata/blobs — never plaintext previews or filenames.
+        let allowedRootEntries: Set<String> = ["blobs", ".tmp", "vault.meta.json", "manifest.vault", ".metadata_never_index"]
+        let rootEntries = Set(try fm.contentsOfDirectory(atPath: vaultDir.path))
+        #expect(rootEntries.isSubset(of: allowedRootEntries))
+        let tmpEntries = try fm.contentsOfDirectory(atPath: vaultDir.appending(path: ".tmp").path)
+            .filter { $0 != ".metadata_never_index" }
+        #expect(tmpEntries.isEmpty)
+        let blobEntries = try fm.contentsOfDirectory(at: vaultDir.appending(path: "blobs"), includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent != ".metadata_never_index" }
+        #expect(blobEntries.count == 2)
+        #expect(blobEntries.allSatisfy { $0.pathExtension.isEmpty })
+    }
+
+    @MainActor
+    @Test("Contended restoreAsync and refused explicit destinations preserve catalog and encrypted blobs")
+    func concurrentWriterAndExplicitDestinationRefusalsPreserveVault() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+        let readOnlyDest = root.appending(path: "readonly-dest", directoryHint: .isDirectory)
+        let writableDest = root.appending(path: "writable-dest", directoryHint: .isDirectory)
+        try fm.createDirectory(at: readOnlyDest, withIntermediateDirectories: true)
+        try fm.createDirectory(at: writableDest, withIntermediateDirectories: true)
+        defer { _ = Darwin.chmod(readOnlyDest.path, 0o700) }
+
+        let service = PrivateVaultService(
+            vaultDirectory: vaultDir, keyBackend: MemoryKeyBackend(), observeSleep: false)
+        try #require(await service.unlock())
+
+        let source = root.appending(path: "report.txt")
+        let payload = Data("locked-restore-fixture".utf8)
+        try payload.write(to: source)
+        try #require(service.addFile(from: source, moveOriginal: true))
+        let item = try #require(service.status.items.first)
+        let manifestURL = vaultDir.appending(path: "manifest.vault")
+        let blobURL = vaultDir.appending(path: "blobs").appending(path: item.storedFileName)
+        let manifestBefore = try Data(contentsOf: manifestURL)
+        let blobBefore = try Data(contentsOf: blobURL)
+
+        // Hold an exclusive vault lock while restoreAsync runs through finishRestore.
+        let lockFD = Darwin.open(vaultDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(lockFD >= 0)
+        try #require(flock(lockFD, LOCK_EX | LOCK_NB) == 0)
+        #expect(!(await service.restoreAsync(id: item.id)))
+        _ = flock(lockFD, LOCK_UN)
+        Darwin.close(lockFD)
+
+        #expect(service.status.lastError != nil)
+        #expect(!fm.fileExists(atPath: source.path))
+        #expect(try Data(contentsOf: manifestURL) == manifestBefore)
+        #expect(try Data(contentsOf: blobURL) == blobBefore)
+        #expect(service.status.items.contains { $0.id == item.id })
+        #expect(try fm.contentsOfDirectory(atPath: root.path)
+            .filter { $0.hasPrefix(".ifinder-restore-") }.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: vaultDir.path)
+            .filter { $0.hasPrefix(PrivateVaultStorage.RestoreReceipt.prefix) }.isEmpty)
+
+        // Explicit destination pointing inside the vault via a symlink is refused cleanly.
+        let symlinkToVault = root.appending(path: "vault-link")
+        try fm.createSymbolicLink(at: symlinkToVault, withDestinationURL: vaultDir)
+        #expect(!service.restore(id: item.id, to: symlinkToVault))
+        #expect(!service.restore(id: item.id, to: symlinkToVault.appending(path: "blobs", directoryHint: .isDirectory)))
+        #expect(try Data(contentsOf: blobURL) == blobBefore)
+        #expect(service.status.items.contains { $0.id == item.id })
+
+        // Explicit read-only destination (skip POSIX chmod check if running as root).
+        if geteuid() != 0 {
+            _ = Darwin.chmod(readOnlyDest.path, 0o500)
+            #expect(!service.restore(id: item.id, to: readOnlyDest))
+            #expect(service.status.lastError?.contains("Permission was denied") == true)
+            _ = Darwin.chmod(readOnlyDest.path, 0o700)
+            #expect(try fm.contentsOfDirectory(atPath: readOnlyDest.path).isEmpty)
+            #expect(try fm.contentsOfDirectory(atPath: vaultDir.path)
+                .filter { $0.hasPrefix(PrivateVaultStorage.RestoreReceipt.prefix) }.isEmpty)
+            #expect(try Data(contentsOf: blobURL) == blobBefore)
+            #expect(service.status.items.contains { $0.id == item.id })
+        }
+
+        // Valid explicit destination restores byte-for-byte.
+        try #require(service.restore(id: item.id, to: writableDest))
+        #expect(try Data(contentsOf: writableDest.appending(path: "report.txt")) == payload)
+    }
+
+    @MainActor
+    @Test("Two services racing first-use preserve one key, ignore stale lock for recovery, detect mismatch on empty catalog, and keep recovery code on header sync error")
+    func twoServiceFirstUseRaceAndKeyConsistency() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+
+        @MainActor
+        final class BarrierBackend: PrivateVaultService.KeyBackend {
+            var storedKey: SymmetricKey?
+            var saveCount = 0
+            private var authArrived = 0
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func loadMasterKey() throws -> SymmetricKey? { storedKey }
+            func saveMasterKey(_ key: SymmetricKey) throws {
+                saveCount += 1
+                storedKey = key
+            }
+            func authenticate(reason: String) async -> Bool {
+                authArrived += 1
+                if authArrived < 2 {
+                    await withCheckedContinuation { waiters.append($0) }
+                } else {
+                    let pending = waiters
+                    waiters.removeAll()
+                    for waiter in pending { waiter.resume() }
+                }
+                return true
+            }
+        }
+
+        let backend = BarrierBackend()
+        let serviceA = PrivateVaultService(vaultDirectory: vaultDir, keyBackend: backend, observeSleep: false)
+        let serviceB = PrivateVaultService(vaultDirectory: vaultDir, keyBackend: backend, observeSleep: false)
+
+        async let unlockA = serviceA.unlock()
+        async let unlockB = serviceB.unlock()
+        let (okA, okB) = await (unlockA, unlockB)
+        #expect(okA && okB)
+        #expect(backend.saveCount == 1)
+        let codes = [serviceA.status.pendingRecoveryCode, serviceB.status.pendingRecoveryCode].compactMap { $0 }
+        #expect(codes.count == 1)
+        let canonicalKey = try #require(backend.storedKey)
+        serviceA.lock()
+        serviceB.lock()
+
+        // Lock contention must NOT set needsRecoveryCode even when vault.meta.json exists.
+        let lockFD = Darwin.open(vaultDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(lockFD >= 0)
+        try #require(flock(lockFD, LOCK_EX | LOCK_NB) == 0)
+        let contended = PrivateVaultService(vaultDirectory: vaultDir, keyBackend: backend, observeSleep: false)
+        #expect(!(await contended.unlock()))
+        #expect(!contended.status.needsRecoveryCode)
+        #expect(contended.status.pendingRecoveryCode == nil)
+        #expect(backend.storedKey == canonicalKey)
+        _ = flock(lockFD, LOCK_UN)
+        Darwin.close(lockFD)
+
+        // Mismatched Keychain key with an empty catalog (no manifest.vault) must trigger recovery without overwriting Keychain.
+        let wrongKey = PrivateVaultCrypto.generateMasterKey()
+        backend.storedKey = wrongKey
+        #expect(!fm.fileExists(atPath: vaultDir.appending(path: "manifest.vault").path))
+        #expect(!(await serviceA.unlock()))
+        #expect(serviceA.status.needsRecoveryCode)
+        #expect(backend.storedKey == wrongKey)
+        #expect(backend.saveCount == 1)
+
+        // Pre-existing Keychain key on a brand-new empty directory must refuse to overwrite Keychain.
+        let emptyVaultDir = root.appending(path: "empty-vault", directoryHint: .isDirectory)
+        let orphanService = PrivateVaultService(
+            vaultDirectory: emptyVaultDir, keyBackend: backend, observeSleep: false)
+        #expect(!(await orphanService.unlock()))
+        #expect(!orphanService.status.needsRecoveryCode)
+        #expect(backend.storedKey == wrongKey)
+        #expect(backend.saveCount == 1)
+
+        // Post-rename directory sync failure during saveMetaHeader must keep pendingRecoveryCode visible with explicit warning.
+        let syncFailDir = root.appending(path: "sync-fail-vault", directoryHint: .isDirectory)
+        let syncBackend = MemoryKeyBackend()
+        let syncService = PrivateVaultService(
+            vaultDirectory: syncFailDir, keyBackend: syncBackend, observeSleep: false)
+        syncService.synchronizeCatalog = { _ in
+            errno = EIO
+            return -1
+        }
+        #expect(!(await syncService.unlock()))
+        #expect(syncService.status.pendingRecoveryCode != nil)
+        #expect(syncService.status.lastError?.contains("recovery code") == true)
+        #expect(syncService.status.lastError?.contains("sync failed") == true)
+    }
+
+    @MainActor
+    @Test("Settings-owned transient preview survives lockFromLauncher, closes on full lock, and clears on preview decrypt error")
+    func previewOwnerAndDecryptErrorCleanup() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vaultDir = root.appending(path: "vault", directoryHint: .isDirectory)
+        let service = PrivateVaultService(
+            vaultDirectory: vaultDir, keyBackend: MemoryKeyBackend(), observeSleep: false)
+        try #require(await service.unlock(fromLauncher: true))
+
+        let photo = root.appending(path: "pic.png")
+        try makeTinyPNGData().write(to: photo)
+        try #require(service.addFile(from: photo, moveOriginal: true))
+        let item = try #require(service.status.items.first)
+
+        var dismissals = 0
+        service.onDismissPreview = { dismissals += 1 }
+        service.open(id: item.id, preview: true, owner: .settings)
+        service.lockFromLauncher()
+        #expect(dismissals == 0)
+
+        service.lock(closingViewer: true)
+        #expect(dismissals == 1)
+
+        // Corrupt the blob so preview decrypt fails and verify the prior transient preview is dismissed.
+        try #require(await service.unlock(fromLauncher: true))
+        service.open(id: item.id, preview: true, owner: .launcher)
+        let blobURL = vaultDir.appending(path: "blobs").appending(path: item.storedFileName)
+        try Data("corrupt".utf8).write(to: blobURL)
+        service.open(id: item.id, preview: true, owner: .launcher)
+        #expect(dismissals == 2)
+        #expect(service.status.lastError?.contains("Couldn’t decrypt") == true)
+    }
+
+    @MainActor
+    @Test("Legacy unencrypted thumbnail rejects mismatched on-disk size, over-budget files, and symlinks")
+    func legacyThumbnailRejectsSymlinkAndSizeMismatch() async throws {
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+
+        let pngData = try makeTinyPNGData()
+        let realFile = root.appending(path: "real.png")
+        try pngData.write(to: realFile)
+        let symPath = root.appending(path: "sym-item.png")
+        try fm.createSymbolicLink(at: symPath, withDestinationURL: realFile)
+        let oversizePath = root.appending(path: "size-mismatch.png")
+        try (pngData + Data([0, 1, 2])).write(to: oversizePath)
+
+        #expect(PrivateVaultService.readBoundedRegularFile(
+            at: realFile, expectedLength: Int64(pngData.count), maxBytes: 40 * 1024 * 1024) == pngData)
+        #expect(PrivateVaultService.readBoundedRegularFile(
+            at: symPath, expectedLength: Int64(pngData.count), maxBytes: 40 * 1024 * 1024) == nil)
+        #expect(PrivateVaultService.readBoundedRegularFile(
+            at: oversizePath, expectedLength: Int64(pngData.count), maxBytes: 40 * 1024 * 1024) == nil)
+        #expect(PrivateVaultService.readBoundedRegularFile(
+            at: realFile, expectedLength: Int64(pngData.count), maxBytes: Int64(pngData.count - 1)) == nil)
     }
 }

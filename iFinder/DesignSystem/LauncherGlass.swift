@@ -245,79 +245,73 @@ struct SettingsSurfaceStyle: Equatable, Sendable {
 
     var clampedDepth: Double { launcherStyle.clampedDepth }
 
-    /// Translucent smoked sidebar backing is used only when OS transparency and contrast allow it.
-    var usesTranslucentSidebar: Bool { !reduceTransparency && !highContrast }
+    /// Translucent sidebar backing is used in light mode when OS settings allow; dark mode stays pure AMOLED black.
+    var usesTranslucentSidebar: Bool { !isDark && !reduceTransparency && !highContrast }
 
     var tintColor: Color { launcherStyle.tintColor }
 
-    /// Calm obsidian canvas in dark mode; soft neutral milk ground in light mode.
+    /// Pure `#000000` AMOLED canvas in dark mode; soft neutral milk ground in light mode.
     var detailBackgroundColor: Color {
-        if reduceTransparency {
-            return isDark
-                ? Color(red: 0.095, green: 0.100, blue: 0.118)
-                : Color(red: 0.945, green: 0.949, blue: 0.961)
-        }
-        return isDark
-            ? Color(red: 0.055, green: 0.060, blue: 0.075)
-            : Color(red: 0.953, green: 0.957, blue: 0.969)
+        if isDark { return Color.black }
+        if reduceTransparency { return Color(red: 0.945, green: 0.949, blue: 0.961) }
+        return Color(red: 0.953, green: 0.957, blue: 0.969)
     }
 
-    /// Sidebar tint opacity matched to the smoked obsidian launcher palette.
+    /// Sidebar tint opacity: opaque pure black in dark mode, milk glass in light mode.
     var sidebarTintOpacity: Double {
-        if reduceTransparency { return 1 }
-        if highContrast { return isDark ? 0.94 : 0.95 }
-        let f = clampedDepth
-        return isDark ? (0.52 + 0.28 * f) : (0.50 + 0.26 * f)
+        if isDark || reduceTransparency { return 1 }
+        if highContrast { return 0.95 }
+        return 0.50 + 0.26 * clampedDepth
     }
 
     var sidebarTintColor: Color {
-        isDark ? launcherStyle.tintColor : Color.white
+        isDark ? Color.black : Color.white
     }
 
     var sidebarSelectionFill: Color {
         if highContrast {
-            return isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.14)
+            return isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14)
         }
-        return isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
+        return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
     }
 
     var sidebarSelectionStroke: Color {
         if highContrast {
             return isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.32)
         }
-        return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)
+        return isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.09)
     }
 
-    /// Elevated grouped surface: restrained lift on dark obsidian, crisp milk card in light mode.
+    /// Elevated grouped surface: subtle gray bar over pure black in dark mode, crisp milk card in light mode.
     var cardFill: Color {
         if reduceTransparency {
             return isDark
-                ? Color(red: 0.133, green: 0.141, blue: 0.165)
+                ? Color(red: 0.11, green: 0.11, blue: 0.12)
                 : Color.white
         }
         if highContrast {
-            return isDark ? Color.white.opacity(0.11) : Color.white
+            return isDark ? Color(red: 0.13, green: 0.13, blue: 0.145) : Color.white
         }
-        return isDark ? Color.white.opacity(0.055) : Color.white.opacity(0.90)
+        return isDark ? Color(red: 0.09, green: 0.09, blue: 0.10) : Color.white.opacity(0.90)
     }
 
     var cardStroke: Color {
         if highContrast {
             return isDark ? Color.white.opacity(0.32) : Color.black.opacity(0.26)
         }
-        return isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+        return isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
     }
 
     var controlFill: Color {
         if reduceTransparency {
             return isDark
-                ? Color(red: 0.165, green: 0.173, blue: 0.200)
+                ? Color(red: 0.16, green: 0.16, blue: 0.18)
                 : Color(red: 0.915, green: 0.920, blue: 0.935)
         }
         if highContrast {
-            return isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.11)
+            return isDark ? Color(red: 0.19, green: 0.19, blue: 0.21) : Color.black.opacity(0.11)
         }
-        return isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.065)
+        return isDark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.black.opacity(0.065)
     }
 
     var hairlineColor: Color {
@@ -377,10 +371,10 @@ struct SettingsSurfaceStyle: Equatable, Sendable {
 
     var iconShadowOpacity: Double { isDark ? 0.32 : 0.12 }
 
-    /// Smoked obsidian / neutral milk window backing for `NSWindow.backgroundColor`.
+    /// Pure AMOLED black / neutral milk window backing for `NSWindow.backgroundColor`.
     static let windowBackgroundNSColor = NSColor(name: nil) { appearance in
         if appearance.isDark {
-            return NSColor(srgbRed: 0.055, green: 0.060, blue: 0.075, alpha: 1)
+            return NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
         }
         return NSColor(srgbRed: 0.953, green: 0.957, blue: 0.969, alpha: 1)
     }
@@ -402,7 +396,7 @@ extension View {
     }
 }
 
-/// Calm obsidian / neutral milk window canvas placed behind Settings detail `Form`s.
+/// Pure AMOLED black / neutral milk window canvas placed behind Settings detail `Form`s.
 struct SettingsDetailBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -417,12 +411,12 @@ struct SettingsDetailBackdrop: View {
             depth: depth)
         ZStack {
             style.detailBackgroundColor
-            if !style.reduceTransparency {
+            if !style.isDark, !style.reduceTransparency {
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(style.isDark ? 0.025 : 0.14),
+                        Color.white.opacity(0.14),
                         .clear,
-                        Color.black.opacity(style.isDark ? 0.06 : 0.015)
+                        Color.black.opacity(0.015)
                     ],
                     startPoint: .top, endPoint: .bottom)
             }
@@ -432,7 +426,7 @@ struct SettingsDetailBackdrop: View {
     }
 }
 
-/// Translucent smoked obsidian / milk backing behind the Settings sidebar list.
+/// Pure AMOLED black / translucent milk backing behind the Settings sidebar.
 struct SettingsSidebarBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -446,7 +440,9 @@ struct SettingsSidebarBackdrop: View {
             reduceTransparency: reduceTransparency,
             depth: depth)
         ZStack {
-            if style.reduceTransparency {
+            if style.isDark {
+                Color.black
+            } else if style.reduceTransparency {
                 Color(nsColor: .windowBackgroundColor)
             } else {
                 if style.usesTranslucentSidebar {
@@ -455,9 +451,9 @@ struct SettingsSidebarBackdrop: View {
                 style.sidebarTintColor.opacity(style.sidebarTintOpacity)
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(style.isDark ? 0.035 : 0.16),
+                        Color.white.opacity(0.16),
                         .clear,
-                        Color.black.opacity(style.isDark ? 0.06 : 0.02)
+                        Color.black.opacity(0.02)
                     ],
                     startPoint: .top, endPoint: .bottom)
             }

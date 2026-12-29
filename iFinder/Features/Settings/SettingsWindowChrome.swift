@@ -17,8 +17,8 @@ final class SettingsWindowChrome: WindowChrome {
         window.toolbarStyle = .unified
         // `.automatic` draws a hairline once content scrolls under the bar, splitting the surface.
         window.titlebarSeparatorStyle = .none
-        // Transparent opts the titlebar out of the system's glass band; Settings wants it drawn.
-        window.titlebarAppearsTransparent = false
+        // Blend the titlebar seamlessly into the pure black AMOLED / neutral milk window backing.
+        window.titlebarAppearsTransparent = true
         // Stock Settings isn't dragged by its content — a drag on a `Form` shouldn't move the window.
         window.isMovableByWindowBackground = false
         // Match the smoked obsidian / neutral milk backdrop before SwiftUI paints its first frame.

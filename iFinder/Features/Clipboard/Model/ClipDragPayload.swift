@@ -10,9 +10,12 @@ enum ClipDragPayload: Equatable, Sendable {
 extension ClipboardItem {
     /// `textForm` stays the one answer to a link, so the drag and the type filter cannot disagree.
     var dragPayload: ClipDragPayload {
+        dragPayload(resolvedText: text ?? "")
+    }
+
+    func dragPayload(resolvedText copy: String) -> ClipDragPayload {
         if let path = imagePath ?? filePath { return .file(URL(fileURLWithPath: path)) }
-        let copy = text ?? ""
-        guard textForm == .link else { return .text(copy) }
+        guard Self.classify(copy) == .link else { return .text(copy) }
         switch QuicklinkDestination.detect(copy) {
         case .web(let url), .network(let url), .deeplink(let url): return .link(url, copy)
         case .path, nil: return .text(copy)

@@ -106,10 +106,34 @@ extension WidgetsSuite {
                 AppSettings(defaults: scratch.defaults, domain: scratch.name).widgetLayout == WidgetLayout())
         }
 
+        @Test func pagesRespectLimitsPersistenceAndSurviveRemovingLastCard() throws {
+            var layout = WidgetLayout()
+            layout.add(.notes)
+            layout.add(.native(.audio))
+            layout.resize(.notes, to: 8)
+            let original = layout
+            for card in NativeWidget.allCases {
+                let widget = LauncherWidget.native(card)
+                #expect(LauncherWidget(rawValue: widget.rawValue) == widget)
+                layout.addPage(startingWith: widget)
+            }
+            #expect(layout.pageCount == WidgetLayout.pageLimit)
+            #expect(WidgetLayout.valid(layout))
+            layout.selectPage(0)
+            #expect(layout.slots == original.slots)
+            #expect(WidgetLayout(settingsJSON: layout.settingsJSON) == layout)
+            layout.selectPage(3)
+            #expect(try JSONDecoder().decode(WidgetLayout.self, from: JSONEncoder().encode(layout)) == layout)
+            layout.remove(layout.slots[0].kind)
+            #expect(layout.pageCount == WidgetLayout.pageLimit - 1)
+            while layout.pageCount > 1 { layout.selectPage(1); layout.removePage() }
+            #expect(layout == original)
+        }
+
         @Test func allElevenOrderedWidthsRoundTrip() throws {
             var layout = WidgetLayout()
             #expect(layout.visible.isEmpty)
-            #expect(LauncherWidget.builtIns.count == 11)
+            #expect(LauncherWidget.builtIns.count == 11 + NativeWidget.allCases.count)
             var shapes = Set<[Int]>()
             for kind in LauncherWidget.builtIns.prefix(4) {
                 layout.add(kind)

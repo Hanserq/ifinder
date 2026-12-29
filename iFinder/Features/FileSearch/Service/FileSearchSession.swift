@@ -12,13 +12,17 @@ final class FileSearchSession {
         case ready
     }
 
+    let batch = FileBatchSelection<URL>()
     private(set) var results: [FileSearchResult] = []
     private(set) var state: State = .idle
     /// The published search: the filter belongs to it, so narrowing re-runs the same words.
     private var request: Request?
-    private var revision = 0
+    private(set) var revision = 0
     @ObservationIgnored private var pending: (request: Request, revision: Int)?
     @ObservationIgnored private var workerTask: Task<Void, Never>?
+    @ObservationIgnored private var runningTask: Task<Void, Never>?
+    @ObservationIgnored private var runningGeneration = 0
+    @ObservationIgnored private var workerGeneration = 0
     @ObservationIgnored private let searchOperation: SearchOperation
     /// Kept across closes, so the blank screen opens on its rows instead of on nothing.
     @ObservationIgnored private var recent: [FileSearchResult]?
@@ -56,9 +60,11 @@ final class FileSearchSession {
                 }
                 return index.search(prepared, filter: effectiveFilter)
             }.value
+            guard !Task.isCancelled else { return [] }
             var merged = names
             if let projectDirs, (effectiveFilter == .all || effectiveFilter == .folders) {
                 let dirs = await projectDirs()
+                guard !Task.isCancelled else { return [] }
                 let terms = effectiveQuery.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
                 if !terms.isEmpty {
                     let home = FileManager.default.homeDirectoryForCurrentUser
@@ -77,8 +83,10 @@ final class FileSearchSession {
                     }
                 }
             }
+            guard !Task.isCancelled else { return [] }
             if let contentSearch, !effectiveQuery.contains("/"), effectiveQuery != "~" {
                 let contentHits = await contentSearch(effectiveQuery, effectiveFilter)
+                guard !Task.isCancelled else { return [] }
                 if !contentHits.isEmpty {
                     let existing = Set(contentHits.map(\.id))
                     var base = merged.filter { !existing.contains($0.id) }
@@ -86,7 +94,7 @@ final class FileSearchSession {
                     merged = Array(base.prefix(200))
                 }
             }
-            guard let videos else { return merged }
+            guard !Task.isCancelled, let videos else { return merged }
             return await videos.merging(merged, query: effectiveQuery, filter: effectiveFilter)
         }
     }
@@ -101,6 +109,7 @@ final class FileSearchSession {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = Request(query: query, filter: filter)
         guard request != self.request else { return nil }
+        batch.cancel()
         let task = enqueue(request)
         if request == .recent, let recent {
             results = recent
@@ -137,18 +146,27 @@ final class FileSearchSession {
 
     /// Idle already means no results and nothing that can publish, so it notifies no observer.
     func cancel() {
-        guard request != nil else { return }
+        batch.cancel()
+        guard request != nil || workerTask != nil else { return }
         revision &+= 1
+        workerGeneration &+= 1
         pending = nil
         request = nil
+        workerTask?.cancel()
+        workerTask = nil
+        runningTask?.cancel()
         results = []
         state = .idle
     }
 
     /// A trashed row names a file that is gone, so it leaves the published results with it.
     func remove(_ result: FileSearchResult) {
-        results.removeAll { $0.id == result.id }
-        recent?.removeAll { $0.id == result.id }
+        let path = result.id
+        let matches: (FileSearchResult) -> Bool = {
+            $0.id == path || (result.isDirectory && $0.id.hasPrefix(path + "/"))
+        }
+        results.removeAll(where: matches)
+        recent?.removeAll(where: matches)
     }
 
     private func enqueue(_ request: Request) -> Task<Void, Never> {
@@ -156,24 +174,42 @@ final class FileSearchSession {
         self.request = request
         state = .searching
         pending = (request, revision)
-        if let workerTask { return workerTask }
+        let previousWorker = workerTask
+        let activeRun = runningTask
+        previousWorker?.cancel()
+        activeRun?.cancel()
+        workerGeneration &+= 1
+        let generation = workerGeneration
         let task = Task { [weak self] in
+            if let activeRun { await activeRun.value }
             guard let self else { return }
-            await self.runWorker()
+            await self.runWorker(generation: generation)
         }
         workerTask = task
         return task
     }
 
-    private func runWorker() async {
-        while let next = pending {
+    private func runWorker(generation: Int) async {
+        guard !Task.isCancelled, workerGeneration == generation else { return }
+        runningTask = workerTask
+        runningGeneration = generation
+        defer {
+            if workerGeneration == generation {
+                workerTask = nil
+            }
+            if runningGeneration == generation {
+                runningTask = nil
+            }
+        }
+        while !Task.isCancelled, workerGeneration == generation, let next = pending {
             pending = nil
             let found = await run(next.request)
-            guard revision == next.revision, request == next.request else { continue }
+            guard !Task.isCancelled, workerGeneration == generation,
+                revision == next.revision, request == next.request
+            else { continue }
             if results != found { results = found }
             state = .ready
         }
-        workerTask = nil
     }
 
     /// Recent's rows are kept whoever asked; stamped, so a late finisher never replaces newer rows.
@@ -182,7 +218,7 @@ final class FileSearchSession {
         recentStamp &+= 1
         let stamp = recentStamp
         let found = await searchOperation(request.query, request.filter)
-        if stamp == recentStamp { recent = found }
+        if !Task.isCancelled, stamp == recentStamp { recent = found }
         return found
     }
 }

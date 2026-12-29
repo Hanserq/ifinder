@@ -10,6 +10,8 @@ struct SettingsBackup: Codable {
     var windowLayouts: [WindowLayout]?
     var windowRooms: [Room]?
     var customWindowSizes: [CustomWindowSize]?
+    /// Definitions only. The active mode and its device restore snapshot stay on the original Mac.
+    var moodModes: [MoodMode]?
     var favoriteApps: [String]?
     var hiddenLauncherItems: [String]?
     var hiddenLauncherKinds: [String]?
@@ -116,6 +118,7 @@ struct SettingsBackup: Codable {
         var windowLayouts: [String: HotKeyBinding]?
         var windowRooms: [String: HotKeyBinding]?
         var customWindowSizes: [String: HotKeyBinding]?
+        var moodModes: [String: HotKeyBinding]?
     }
 
     struct ApplySummary {
@@ -133,6 +136,7 @@ struct SettingsBackup: Codable {
         var windowLayouts = 0
         var windowRooms = 0
         var customWindowSizes = 0
+        var moodModes = 0
     }
 }
 
@@ -163,6 +167,7 @@ extension SettingsBackup {
             part.hotkeys?.windowLayouts = nil
             part.hotkeys?.windowRooms = nil
             part.hotkeys?.customWindowSizes = nil
+            part.moodModes = moodModes
             part.favoriteApps = favoriteApps
             part.hiddenLauncherItems = hiddenLauncherItems
             part.hiddenLauncherKinds = hiddenLauncherKinds

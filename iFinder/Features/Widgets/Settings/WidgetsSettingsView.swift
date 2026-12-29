@@ -5,6 +5,8 @@ struct WidgetsSettingsView: View {
     @Environment(ExtensionCoordinator.self) private var extensions
     @Environment(SettingsNavigationState.self) private var navigation
     @State private var undo: Edit?
+    @State private var filter = ""
+    @State private var preview: LauncherWidget?
 
     private struct Edit {
         let before: WidgetLayout
@@ -19,8 +21,14 @@ struct WidgetsSettingsView: View {
         #endif
     }
 
+    private var allCards: [LauncherWidget] {
+        LauncherWidget.builtIns.filter { $0 != .flightTracker }
+            + extensions.widgetIDs.map(LauncherWidget.extensionCommand)
+    }
+
     private var gallery: [LauncherWidget] {
-        LauncherWidget.builtIns.filter { $0 != .flightTracker } + extensions.widgetIDs.map(LauncherWidget.extensionCommand)
+        allCards.filter { filter.isEmpty || $0.title(in: extensions).localizedCaseInsensitiveContains(filter)
+            || purpose(of: $0).localizedCaseInsensitiveContains(filter) }
     }
 
     var body: some View {
@@ -47,10 +55,44 @@ struct WidgetsSettingsView: View {
                 }
                 compactModeRow
                 if !layout.slots.isEmpty {
+                    HStack {
+                        if layout.pageCount > 1 {
+                            Picker("Page", selection: Binding(get: { layout.pageIndex }, set: { index in
+                                edit { $0.selectPage(index) }
+                            })) {
+                                ForEach(0..<layout.pageCount, id: \.self) { i in Text("\(i + 1)").tag(i) }
+                            }.pickerStyle(.segmented).frame(maxWidth: 290)
+                            Button(role: .destructive) { edit { $0.removePage() } } label: {
+                                Image(systemName: "minus.circle")
+                            }.accessibilityLabel("Remove Page")
+                        }
+                        Spacer()
+                        if layout.pageCount < WidgetLayout.pageLimit {
+                            Menu("New Page") {
+                                ForEach(allCards) { kind in
+                                    Button(kind.title(in: extensions)) { edit { $0.addPage(startingWith: kind) } }
+                                }
+                            }.fixedSize()
+                        }
+                    }
+                }
+                if !layout.slots.isEmpty {
                     WidgetStrip(slots: layout.slots) { slot in
                         WidgetSample(
                             kind: slot.kind, compact: layout.slots.count > 2 && slot.span < 6, span: slot.span
                         )
+                        .overlay {
+                            Color.clear.contentShape(Rectangle())
+                                .draggable("ifinder-widget:" + slot.kind.rawValue)
+                                .dropDestination(for: String.self) { values, _ in
+                                    guard let value = values.first, value.hasPrefix("ifinder-widget:"),
+                                        let source = LauncherWidget(rawValue: String(value.dropFirst(15))),
+                                        let index = layout.index(of: slot.kind), layout.index(of: source) != nil
+                                    else { return false }
+                                    edit { $0.move(source, to: index) }
+                                    return true
+                                }
+                        }
                     }
                     .opacity(layout.hidden ? 0.55 : 1)
                     ForEach(layout.slots) { slot in
@@ -66,7 +108,7 @@ struct WidgetsSettingsView: View {
             if layout.index(of: .flightTracker) != nil || settings.widgetFlight != nil {
                 FlightSettings()
             }
-            if layout.index(of: .weather) != nil || settings.weatherPlace != nil {
+            if layout.index(of: .weather) != nil || layout.index(of: .native(.daylight)) != nil || settings.weatherPlace != nil {
                 WeatherSettings()
             }
             if layout.index(of: .worldClocks) != nil {
@@ -77,7 +119,16 @@ struct WidgetsSettingsView: View {
                     Toggle("Hide note and chat titles", isOn: $settings.widgetLayout.hideTitles)
                 }
             }
+            if layout.index(of: .native(.countdown)) != nil || layout.index(of: .native(.habit)) != nil
+                || layout.index(of: .native(.photo)) != nil || layout.index(of: .native(.shortcuts)) != nil {
+                PersonalWidgetSettings(layout: layout)
+            }
             Section("Widget Gallery") {
+                TextField("Filter widgets", text: $filter)
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Filter widgets")
+                if gallery.isEmpty {
+                    Button("Clear Search") { filter = "" }
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 196), spacing: 12)], spacing: 16) {
                     ForEach(gallery) { kind in
                         galleryCard(kind)
@@ -181,6 +232,14 @@ struct WidgetsSettingsView: View {
         return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             WidgetSample(kind: kind)
                 .overlay {
+                    Button { preview = kind } label: {
+                        Color.clear.contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("Preview")
+                }
+                .popover(isPresented: Binding(get: { preview == kind }, set: { if !$0 { preview = nil } })) {
+                    WidgetSizePreview(kind: kind).environment(extensions)
+                }
+                .overlay {
                     if added {
                         sampleShape.strokeBorder(.tint, lineWidth: 1)
                     }
@@ -219,6 +278,7 @@ struct WidgetsSettingsView: View {
 
     private func purpose(of kind: LauncherWidget) -> String {
         switch kind {
+        case .native(let card): card.detail
         case .extensionCommand(let id): extensions.bundles[id.extensionID]?.manifest.name ?? id.extensionID
         case .weather: String(localized: "Hourly forecast for a city you choose.")
         case .flightTracker: String(localized: "Track a flight’s status, gate and arrival time.")

@@ -106,6 +106,38 @@ enum SettingsTab: CaseIterable, Identifiable {
         }
     }
 
+    /// Monochrome line-art SF Symbol for the Settings sidebar (no filled or inverted variants).
+    var sidebarSystemImage: String {
+        switch self {
+        case .general: return "switch.2"
+        case .iCloudSync: return "icloud"
+        case .applications: return "square.grid.2x2"
+        case .systemSettings: return "gearshape"
+        case .systemActions: return "bolt"
+        case .commands: return "terminal"
+        case .quicklinks: return "link"
+        case .appleShortcuts: return "square.2.layers.3d"
+        case .widgets: return "rectangle.3.group"
+        case .fallbacks: return "arrow.turn.down.right"
+        case .ai: return "sparkles"
+        case .quickActions: return "wand.and.sparkles"
+        case .extensions: return "puzzlepiece.extension"
+        case .dictation: return "waveform"
+        case .fileSearch: return "doc.text.magnifyingglass"
+        case .privateVault: return "lock.square.stack"
+        case .notes: return "text.page"
+        case .snippets: return "curlybraces"
+        case .navigation: return "arrow.left.arrow.right"
+        case .windowManagement: return "macwindow"
+        case .clipboard: return "list.clipboard"
+        case .emoji: return "face.smiling"
+        case .calendar: return "calendar"
+        case .permissions: return "lock.shield"
+        case .backup: return "arrow.up.arrow.down.circle"
+        case .about: return "info.circle"
+        }
+    }
+
     var tint: IconTint {
         switch self {
         case .general, .systemSettings, .fallbacks, .about: return .gray
@@ -127,7 +159,7 @@ enum SettingsTab: CaseIterable, Identifiable {
 
 /// Declaration order is display order; not `.Section`, which would shadow SwiftUI's `Section`.
 enum SettingsSection: CaseIterable, Identifiable {
-    case general, launcher, features, advanced
+    case general, launcher, linksAndCommands, searchAndVault, windowsAndAI
     /// See `SettingsTab.id`: distinct types keep the two namespaces from colliding.
     var id: Self { self }
 
@@ -135,26 +167,24 @@ enum SettingsSection: CaseIterable, Identifiable {
         switch self {
         case .general: return String(localized: "General")
         case .launcher: return String(localized: "Launcher")
-        case .features: return String(localized: "Features")
-        case .advanced: return String(localized: "Advanced")
+        case .linksAndCommands: return String(localized: "Links & Commands")
+        case .searchAndVault: return String(localized: "Search & Vault")
+        case .windowsAndAI: return String(localized: "Windows & AI")
         }
     }
 
     var tabs: [SettingsTab] {
         switch self {
-        case .general: return [.general, .iCloudSync, .permissions]
+        case .general:
+            return [.general, .permissions, .iCloudSync, .backup, .about]
         case .launcher:
-            return [
-                .applications, .systemSettings, .systemActions, .commands, .quicklinks,
-                .appleShortcuts, .fallbacks, .widgets
-            ]
-        case .features:
-            // Everyday tools first; AI is an opt-in extra.
-            return [
-                .clipboard, .snippets, .fileSearch, .privateVault, .windowManagement, .navigation, .notes,
-                .calendar, .emoji, .dictation, .ai, .quickActions, .extensions
-            ]
-        case .advanced: return [.backup, .about]
+            return [.applications, .systemSettings, .systemActions, .fallbacks, .widgets, .extensions]
+        case .linksAndCommands:
+            return [.quicklinks, .commands, .appleShortcuts, .quickActions, .snippets, .notes]
+        case .searchAndVault:
+            return [.fileSearch, .privateVault, .clipboard, .calendar, .emoji]
+        case .windowsAndAI:
+            return [.windowManagement, .navigation, .dictation, .ai]
         }
     }
 }

@@ -23,6 +23,7 @@ extension SettingsAnchor {
     static let generalCalculator = Self(tab: .general, title: "Calculator")
     static let generalGeneral = Self(tab: .general, title: "General")
     static let generalDeepLinks = Self(tab: .general, title: "Deeplinks")
+    static let generalSystemHealth = Self(tab: .general, title: "System Health")
 
     static let widgetsFlightTracker = Self(tab: .widgets, title: "Flight Tracker")
 
@@ -32,6 +33,7 @@ extension SettingsAnchor {
     static let systemSettingsSystemSettings = Self(tab: .systemSettings, title: "System Settings")
 
     static let systemActionsSystemActions = Self(tab: .systemActions, title: "System Actions")
+    static let systemActionsMoodModes = Self(tab: .systemActions, title: "Privacy & Focus Shield")
 
     static let commandsCommands = Self(tab: .commands, title: "Commands")
     static let commandsCustomCommands = Self(tab: .commands, title: "Custom Commands")
@@ -65,6 +67,10 @@ extension SettingsAnchor {
     static let quickActionsTranslate = Self(tab: .quickActions, title: "Translate")
 
     static let extensionsExtensions = Self(tab: .extensions, title: "Extensions")
+    static let extensionsBuiltIn = Self(tab: .extensions, title: "Built-in Extensions")
+    static let extensionsExamples = Self(tab: .extensions, title: "Examples")
+    static let extensionsWebProviders = Self(tab: .extensions, title: "Built-in Web Providers")
+    static let extensionsSystemUtilities = Self(tab: .extensions, title: "Built-in System Utilities")
     static let extensionsInstalled = Self(tab: .extensions, title: "Installed")
     static let extensionsCommands = Self(tab: .extensions, title: "Commands")
 

@@ -34,7 +34,7 @@ enum DeepLinkConsentPolicy {
             requiresConsent(id)
         case .togglePalette, .settingsPane:
             false
-        case .dictation, .app, .customCommand, .systemAction, .windowCommand, .windowLayout,
+        case .dictation, .app, .customCommand, .systemAction, .moodMode, .windowCommand, .windowLayout,
             .windowRoom, .customWindowSize, .quicklink, .quickAction, .appleShortcut,
             .extensionCommand, .snippet:
             true
@@ -45,6 +45,9 @@ enum DeepLinkConsentPolicy {
     private static func requiresConsent(_ id: CommandID) -> Bool {
         switch id {
         case .fixGrammar, .rewrite, .translate, .summarize, .pasteSequentially, .openCamera,
+            .captureScreenText, .cycleBluetoothAudio, .toggleTimer, .startStopwatch,
+            .openPortManager, .openMediaActions, .openOfflineTranslate,
+            .cycleMoodMode, .restoreMoodMode,
             .joinNextMeeting, .copyMeetingLink, .openInCalendar, .captureWindowLayout, .openInBrowser,
             .runShellCommand, .switchToPreviousRoom, .tidyCurrentRoom, .quit:
             true

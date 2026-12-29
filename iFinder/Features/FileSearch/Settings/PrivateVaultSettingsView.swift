@@ -6,7 +6,8 @@ import SwiftUI
 private enum PrivateVaultThumbnailCache {
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.totalCostLimit = 16 * 1024 * 1024
+        cache.totalCostLimit = 8 * 1024 * 1024
+        cache.countLimit = 96
         return cache
     }()
 
@@ -19,12 +20,24 @@ private enum PrivateVaultThumbnailCache {
     }
 
     static func store(_ image: NSImage, key: String) {
-        let cost = max(1, Int(image.size.width * image.size.height * 4))
+        let pixels: Int64
+        if let rep = image.representations.max(by: {
+            Int64($0.pixelsWide) * Int64($0.pixelsHigh) < Int64($1.pixelsWide) * Int64($1.pixelsHigh)
+        }), rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            pixels = Int64(rep.pixelsWide) * Int64(rep.pixelsHigh)
+        } else if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            pixels = Int64(cg.width) * Int64(cg.height)
+        } else {
+            pixels = Int64(image.size.width) * Int64(image.size.height)
+        }
+        let cost = max(1, Int(min(Int64(Int.max), pixels * 4)))
         cache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
-    static func cacheKey(itemID: String, entryID: String?, maxPixel: Int) -> String {
-        "\(itemID)|\(entryID ?? "")@\(maxPixel)"
+    static func cacheKey(
+        itemID: String, entryID: String?, maxPixel: Int, vaultKind: PrivateVaultService.VaultKind
+    ) -> String {
+        "\(vaultKind.rawValue)|\(itemID)|\(entryID ?? "")@\(maxPixel)"
     }
 }
 
@@ -62,6 +75,7 @@ struct PrivateVaultSettingsView: View {
     @State private var selectedItemID: String?
     @State private var gridColumns = 4
     @State private var keyMonitor: Any?
+    @State private var selection = FileBatchSelection<String>()
 
     private var surfaceStyle: SettingsSurfaceStyle {
         SettingsSurfaceStyle(
@@ -71,11 +85,33 @@ struct PrivateVaultSettingsView: View {
             depth: glassDepth)
     }
 
-    private var vault: PrivateVaultService.Status { mainApp.status.privateVault }
-    private var listing: VaultListing {
-        VaultListing(status: vault, batchFolder: openBatch, query: searchQuery)
+    private var vault: PrivateVaultService.Status {
+        var status = mainApp.status.privateVault
+        status.items = mainApp.vaultItems
+        return status
     }
-    private var moving: Bool { mainApp.status.vaultImport?.isRunning == true }
+    private var filter: VaultPageFilter {
+        .init(query: searchQuery, batch: openBatch, folderID: openFolderID, subpath: folderSubpath)
+    }
+    private var listing: VaultListing { mainApp.vaultPage?.listing ?? VaultListing() }
+    private var choices: [String] { listing.items.filter(\.isEncrypted).map(\.id) }
+    private var moving: Bool { mainApp.status.vaultImport?.isRunning == true || selection.busy }
+
+    private func selectItem(_ item: PrivateVaultService.Item) {
+        selectedItemID = item.id
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        selection.click(item.id, among: choices)
+    }
+
+    private func performBatch(_ action: FileBatchAction) {
+        let revision = vault.itemsRevision
+        let scope = filter
+        selection.performVaultAction(
+            action, visible: choices, revision: revision,
+            isCurrent: {
+                vault.isUnlocked && vault.itemsRevision == revision && mainApp.vaultPage?.filter == scope
+            }, execute: mainApp.performVaultBatch, release: mainApp.finishVaultShare)
+    }
     private var isGrid: Bool { viewModeRaw != "list" }
     private var activeFolder: PrivateVaultService.Item? {
         guard let openFolderID else { return nil }
@@ -94,6 +130,7 @@ struct PrivateVaultSettingsView: View {
         .alert(item: $confirmation, content: confirmationAlert)
         .onChange(of: vault.isUnlocked) { _, unlocked in
             if !unlocked {
+                selection.cancel()
                 removeKeyMonitor()
                 PrivateVaultThumbnailCache.purge()
                 openFolderID = nil
@@ -111,6 +148,8 @@ struct PrivateVaultSettingsView: View {
             }
         }
         .onChange(of: vault.viewingHiddenVault) { _, _ in
+            selection.cancel()
+            confirmation = nil
             PrivateVaultThumbnailCache.purge()
             openBatch = pendingBatch
             pendingBatch = nil
@@ -120,6 +159,7 @@ struct PrivateVaultSettingsView: View {
             ensureValidSelection()
         }
         .onChange(of: showingScanner) { _, scanning in
+            selection.cancel()
             if scanning {
                 removeKeyMonitor()
             } else if vault.isUnlocked {
@@ -131,13 +171,25 @@ struct PrivateVaultSettingsView: View {
         .onChange(of: openFolderID) { _, _ in ensureValidSelection() }
         .onChange(of: folderSubpath) { _, _ in ensureValidSelection() }
         .onChange(of: vault.hiddenVaultRevealed) { _, _ in ensureValidSelection() }
-        .onChange(of: vault.items) { _, _ in
-            if openFolderID != nil && activeFolder == nil {
+        .onChange(of: filter) { _, next in
+            selection.cancel()
+            mainApp.showVaultPage(next)
+        }
+        .onChange(of: vault.itemsRevision) {
+            if selection.share.isPresented { selection.cancel() }
+            if case .restore = confirmation { confirmation = nil }
+            if case .delete = confirmation { confirmation = nil }
+        }
+        .onChange(of: choices) { _, ids in
+            if mainApp.vaultPage != nil { selection.retain(ids) }
+        }
+        .onChange(of: mainApp.vaultPage?.nextOffset) { _, _ in
+            guard let page = mainApp.vaultPage, page.filter == filter else { return }
+            if openFolderID != nil && page.folder == nil {
                 openFolderID = nil
                 folderSubpath = ""
-            }
-            if let openBatch, !vault.items.contains(where: { $0.batchFolder == openBatch }) {
-                self.openBatch = nil
+            } else if openBatch != nil && page.totalCount == 0 && openFolderID == nil && searchQuery.isEmpty {
+                openBatch = nil
             }
             ensureValidSelection()
         }
@@ -154,16 +206,23 @@ struct PrivateVaultSettingsView: View {
             }
         }
         .onAppear {
+            mainApp.setVaultPaneVisible(true)
             if vault.isUnlocked && !showingScanner {
                 ensureValidSelection()
                 installKeyMonitorIfNeeded()
             }
         }
         .onDisappear {
+            selection.cancel()
+            mainApp.send(.closeVaultQuickLook)
+            mainApp.setVaultPaneVisible(false)
             removeKeyMonitor()
             PrivateVaultThumbnailCache.purge()
             recoveryInput = ""
             confirmation = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppCore.memoryPressureNotification)) { _ in
+            PrivateVaultThumbnailCache.purge()
         }
     }
 
@@ -328,8 +387,23 @@ struct PrivateVaultSettingsView: View {
                     SettingsHairline()
                 }
             }
+            if !showingScanner && (!choices.isEmpty || selection.busy || selection.summary != nil) {
+                FileBatchBar(selection: selection, choices: choices, vault: true,
+                             processed: vault.batchProgress?.processed,
+                             onFocus: { NSApp.keyWindow?.makeFirstResponder(nil) }, perform: performBatch)
+                    .disabled(mainApp.status.vaultImport?.isRunning == true || vault.migrationProgress != nil)
+            }
+            if !showingScanner, let page = mainApp.vaultPage {
+                VaultPageControls(first: page.offset, next: page.nextOffset, count: page.totalCount) {
+                    selection.cancel()
+                    mainApp.showVaultPage(filter, offset: $0)
+                }
+                .disabled(moving)
+            }
             if showingScanner {
                 VaultSmartScannerView { confirmation = .move($0) }
+            } else if mainApp.vaultPage == nil {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let folder = activeFolder {
                 folderContent(folder).disabled(moving)
             } else {
@@ -591,7 +665,13 @@ struct PrivateVaultSettingsView: View {
             let keyCode = event.keyCode
             let hasModifiers = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
             let consumed = MainActor.assumeIsolated {
-                handleKey(keyCode: keyCode, hasModifiers: hasModifiers)
+                guard vault.isUnlocked, !showingScanner, confirmation == nil,
+                    NSApp.modalWindow == nil, !(NSApp.keyWindow?.firstResponder is NSTextView)
+                else { return false }
+                if selection.handleKey(event, focused: selectedItemID, choices: choices, browsing: !moving) {
+                    return true
+                }
+                return handleKey(keyCode: keyCode, hasModifiers: hasModifiers)
             }
             return consumed ? nil : event
         }
@@ -756,7 +836,7 @@ struct PrivateVaultSettingsView: View {
                                     blurred: blurPreviews,
                                     canMoveToHidden: vault.hiddenVaultRevealed && !vault.viewingHiddenVault,
                                     isInsideHidden: vault.viewingHiddenVault,
-                                    onSelect: { selectedItemID = item.id },
+                                    onSelect: { selectItem(item) },
                                     onOpen: { openRootItem(item) },
                                     onQuickLook: {
                                         selectedItemID = item.id
@@ -767,6 +847,8 @@ struct PrivateVaultSettingsView: View {
                                         mainApp.send(.moveVaultItemToKind(item.id, target))
                                     },
                                     onDelete: { confirmation = .delete(item) })
+                                    .batchCheckbox(selection, id: item.isEncrypted ? item.id : nil,
+                                                   name: item.originalName, grid: true) { selectItem(item) }
                                     .id(item.id)
                             }
                         }
@@ -809,7 +891,7 @@ struct PrivateVaultSettingsView: View {
                                 blurred: blurPreviews,
                                 canMoveToHidden: vault.hiddenVaultRevealed && !vault.viewingHiddenVault,
                                 isInsideHidden: vault.viewingHiddenVault,
-                                onSelect: { selectedItemID = item.id },
+                                onSelect: { selectItem(item) },
                                 onOpen: { openRootItem(item) },
                                 onQuickLook: {
                                     selectedItemID = item.id
@@ -820,6 +902,8 @@ struct PrivateVaultSettingsView: View {
                                     mainApp.send(.moveVaultItemToKind(item.id, target))
                                 },
                                 onDelete: { confirmation = .delete(item) })
+                                .batchCheckbox(selection, id: item.isEncrypted ? item.id : nil,
+                                               name: item.originalName, grid: false) { selectItem(item) }
                                 .id(item.id)
                         }
                     }
@@ -958,7 +1042,7 @@ struct PrivateVaultSettingsView: View {
     }
 
     private func folderChildren(of folder: PrivateVaultService.Item, at subpath: String) -> [FolderChild] {
-        VaultListing.children(of: folder, at: subpath, query: searchQuery)
+        mainApp.vaultPage?.children ?? []
     }
 
     private func addItems(foldersOnly: Bool) {
@@ -1542,20 +1626,23 @@ private struct VaultThumbnailView: View {
     let maxPixel: CGFloat
     let blurred: Bool
 
-    @State private var image: NSImage?
+    @State private var loaded: (id: String, image: NSImage)?
 
     var body: some View {
+        let kind: PrivateVaultService.VaultKind = mainApp.status.privateVault.viewingHiddenVault ? .hidden : .standard
         let key = PrivateVaultThumbnailCache.cacheKey(
-            itemID: itemID, entryID: entryID, maxPixel: Int(maxPixel))
+            itemID: itemID, entryID: entryID, maxPixel: Int(maxPixel), vaultKind: kind)
+            + "|\(mainApp.status.vaultItemsRevision)"
+        let taskID = "\(key)|\(mainApp.status.privateVault.isUnlocked)|\(mainApp.status.privateVault.viewingHiddenVault)"
         ZStack {
             Rectangle().fill(.quaternary.opacity(0.6))
             if isDirectory {
                 Image(systemName: "folder.fill")
                     .font(.system(size: maxPixel > 150 ? 38 : 20))
                     .foregroundStyle(.blue)
-            } else if let image {
+            } else if let loaded, loaded.id == key {
                 GeometryReader { proxy in
-                    Image(nsImage: image)
+                    Image(nsImage: loaded.image)
                         .resizable()
                         .scaledToFill()
                         .frame(width: proxy.size.width, height: proxy.size.height)
@@ -1568,19 +1655,23 @@ private struct VaultThumbnailView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .task(id: key) {
-            guard !isDirectory else { return }
+        .task(id: taskID) {
+            loaded = nil
+            guard !isDirectory, mainApp.status.privateVault.isUnlocked else { return }
             if let warm = PrivateVaultThumbnailCache.cached(key: key) {
-                image = warm
+                loaded = (key, warm)
                 return
             }
+            let revision = mainApp.status.vaultItemsRevision
             guard let data = await mainApp.fetchVaultThumbnail(
                 itemID: itemID, entryID: entryID, maxPixel: Int(maxPixel)),
                 !Task.isCancelled, mainApp.status.privateVault.isUnlocked,
+                mainApp.status.vaultItemsRevision == revision,
+                mainApp.vaultItems.contains(where: { $0.id == itemID }),
                 let decoded = NSImage(data: data)
             else { return }
             PrivateVaultThumbnailCache.store(decoded, key: key)
-            image = decoded
+            loaded = (key, decoded)
         }
     }
 
@@ -1604,5 +1695,33 @@ private func vaultBadgeColor(for label: String) -> Color {
     case "Video": return .purple
     case "Image": return .teal
     default: return .gray
+    }
+}
+
+struct VaultPageControls: View {
+    let first: Int
+    let next: Int
+    let count: Int
+    let show: (Int) -> Void
+
+    var body: some View {
+        if first > 0 || next < count {
+            HStack(spacing: 12) {
+                Button { show(max(0, first - VaultItemsPage.size)) } label: {
+                    Label("Previous Page", systemImage: "chevron.left")
+                }
+                .disabled(first == 0)
+                Text(verbatim: "\((first + 1).formatted())–\(next.formatted()) / \(count.formatted())")
+                    .monospacedDigit()
+                Button { show(next) } label: {
+                    Label("Next Page", systemImage: "chevron.right")
+                }
+                .disabled(next >= count)
+            }
+            .labelStyle(.iconOnly)
+            .controlSize(.small)
+            .font(.caption)
+            .padding(.vertical, 4)
+        }
     }
 }

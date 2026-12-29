@@ -18,6 +18,8 @@ final class PalettePanel: NSPanel, AnimatedPanel {
     var onOptionShortcut: ((NSEvent) -> Bool)?
     /// Bare Space while browsing file search results opens Quick Look instead of inserting a space.
     var onSpaceQuickLook: (() -> Bool)?
+    /// Bare Space in launcher triggers compact timer shortcuts (`t20m`, `t80m`, `p20m5`, `ps`, `sw`).
+    var onSpaceTimerShortcut: (() -> Bool)?
     /// The palette's typing context, handed over each time a field takes focus.
     var onFieldEditorFocused: ((NSTextInputContext) -> Void)?
     /// Inline argument fields use arrows at their text boundaries to continue their focus ring.
@@ -202,12 +204,29 @@ final class PalettePanel: NSPanel, AnimatedPanel {
         {
             return
         }
-        // Space opens Quick Look when navigating results instead of typing into the search bar.
+        // Space triggers compact timer shortcuts (`t20m`, `t80m`, `p20m5`, `ps`, `sw`) in root launcher.
+        if event.type == .keyDown,
+            Int(event.keyCode) == kVK_Space,
+            !event.isARepeat,
+            event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
+            paletteState?.mode == .launcher,
+            paletteState?.menuOpen != true,
+            paletteState?.isComposing != true,
+            paletteState?.argumentEntryID == nil,
+            let editor = fieldEditor, !editor.hasMarkedText(), editor.string == paletteState?.query,
+            editor.selectedRange() == NSRange(location: editor.string.utf16.count, length: 0),
+            onSpaceTimerShortcut?() == true
+        {
+            return
+        }
+        // Space opens Quick Look when browsing results (or immediately in empty Private Vault search).
         if event.type == .keyDown,
             Int(event.keyCode) == kVK_Space,
             event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
-            paletteState?.mode == .fileSearch,
-            paletteState?.isBrowsingResults == true,
+            (paletteState?.mode == .fileSearch && paletteState?.isBrowsingResults == true)
+                || (paletteState?.mode == .privateVault
+                    && (paletteState?.isBrowsingResults == true
+                        || paletteState?.query.isEmpty == true)),
             paletteState?.menuOpen != true,
             paletteState?.isComposing != true,
             fieldEditor?.hasMarkedText() != true

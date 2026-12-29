@@ -4,7 +4,10 @@ struct OnboardingFeatureCarousel: View {
     let animates: Bool
 
     private static let symbols =
-        (SettingsSection.features.tabs + SettingsSection.launcher.tabs).map(\.systemImage)
+        (SettingsSection.linksAndCommands.tabs
+            + SettingsSection.searchAndVault.tabs
+            + SettingsSection.windowsAndAI.tabs
+            + SettingsSection.launcher.tabs).map(\.systemImage)
         + [
             CommandID.calculatorHistory.sfSymbol, CommandID.openCamera.sfSymbol,
             CommandID.define.sfSymbol, "keyboard", SettingsTab.backup.systemImage

@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreML
+import Darwin
 import Foundation
 import FileIndexing
 import ImageIO
@@ -236,16 +237,18 @@ final class NSFWContentScanner {
         var scanned = 0
         for item in mediaFiles {
             try Task.checkCancellation()
+            try await waitIfThrottled(ticket: ticket, restoring: item.url.lastPathComponent)
             await MainActor.run {
                 guard self.generation == ticket else { return }
                 self.status.currentFileName = item.url.lastPathComponent
             }
 
-            let best = await scoreMediaWithGemma(
+            let best = try await scoreMediaWithGemma(
                 item: item,
                 weights: weights,
                 positiveVectors: positiveVectors,
-                safeVectors: safeVectors)
+                safeVectors: safeVectors,
+                ticket: ticket)
 
             scanned += 1
             let currentScanned = scanned
@@ -275,13 +278,14 @@ final class NSFWContentScanner {
         item: MediaFile,
         weights: EmbeddingGemmaEngine.WeightPair,
         positiveVectors: [(String, [Float])],
-        safeVectors: [[Float]]
-    ) async -> (label: String, margin: Double, timestampMS: Int64?)? {
-        let frames = await Self.extractFrames(from: item, maxDimension: 512)
-        guard !frames.isEmpty else { return nil }
+        safeVectors: [[Float]],
+        ticket: UInt64
+    ) async throws -> (label: String, margin: Double, timestampMS: Int64?)? {
+        let frames = FrameReader(item: item, maxDimension: 512)
         var best: (label: String, margin: Double, timestampMS: Int64?)?
-        for (image, timestampMS) in frames {
-            if Task.isCancelled { break }
+        while let (image, timestampMS) = await frames.next() {
+            try Task.checkCancellation()
+            try await waitIfThrottled(ticket: ticket, restoring: item.url.lastPathComponent)
             guard let vec = try? await gemmaEngine.embedImage(image, weights: weights), !vec.isEmpty else {
                 continue
             }
@@ -354,43 +358,40 @@ final class NSFWContentScanner {
         }
         let modelRawID = modelID.rawValue
         let stream = AsyncThrowingStream<(Int, String, Candidate?), Error> { continuation in
+            let session = ONNXSession(
+                pythonURL: pythonURL,
+                scriptURL: scriptURL,
+                modelRawID: modelRawID,
+                onnxURL: onnxURL)
             let worker = Task.detached(priority: .utility) {
-                let proc = Process()
-                proc.executableURL = pythonURL
-                proc.arguments = [scriptURL.path, modelRawID, onnxURL.path]
-                var env = ProcessInfo.processInfo.environment
-                env["PYTHONUNBUFFERED"] = "1"
-                proc.environment = env
-                let stdinPipe = Pipe()
-                let stdoutPipe = Pipe()
-                proc.standardInput = stdinPipe
-                proc.standardOutput = stdoutPipe
-                proc.standardError = FileHandle.nullDevice
-
-                let reader = LineReader(handle: stdoutPipe.fileHandleForReading)
+                let reader = LineReader(
+                    handle: session.stdoutPipe.fileHandleForReading,
+                    cancelFD: session.readCancelFD)
                 let tempDir = FileManager.default.temporaryDirectory
                     .appending(path: "ifinder-scan-\(UUID().uuidString)", directoryHint: .isDirectory)
                 try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
                 defer {
-                    try? stdinPipe.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"quit\"}\n".utf8))
-                    try? stdinPipe.fileHandleForWriting.close()
-                    if proc.isRunning { proc.terminate() }
+                    session.reap()
                     try? FileManager.default.removeItem(at: tempDir)
                 }
 
                 do {
-                    try proc.run()
-                    guard let readyLine = reader.readLine(),
+                    guard try session.launch() else { throw CancellationError() }
+                    guard let readyLine = reader.readLine(timeout: 60),
                         let readyData = readyLine.data(using: .utf8),
                         let readyJSON = try? JSONSerialization.jsonObject(with: readyData) as? [String: Any],
                         (readyJSON["ok"] as? Bool) == true
                     else {
+                        if Task.isCancelled || session.isCancelled { throw CancellationError() }
                         let msg = "ONNX scorer failed to start for \(modelRawID)."
                         throw ScanFailure.runtimeError(msg)
                     }
 
                     for (idx, item) in mediaFiles.enumerated() {
-                        if Task.isCancelled { break }
+                        try Task.checkCancellation()
+                        try await Self.waitIfThrottled(restoring: item.url.lastPathComponent) { message in
+                            continuation.yield((idx, message, nil))
+                        }
                         continuation.yield((idx, item.url.lastPathComponent, nil))
                         guard ContentFileIdentity.read(at: item.url) == item.identity else {
                             continuation.yield((idx + 1, item.url.lastPathComponent, nil))
@@ -399,19 +400,29 @@ final class NSFWContentScanner {
 
                         var top: (label: String, score: Double, ts: Int64?)?
                         if item.isVideo {
-                            let frames = await Self.extractFrames(from: item, maxDimension: 640)
-                            for (cgImage, ts) in frames {
-                                if Task.isCancelled { break }
+                            let frames = FrameReader(item: item, maxDimension: 640)
+                            while let (cgImage, ts) = await frames.next() {
+                                try Task.checkCancellation()
+                                try await Self.waitIfThrottled(restoring: item.url.lastPathComponent) { message in
+                                    continuation.yield((idx, message, nil))
+                                }
                                 let frameURL = tempDir.appending(path: "f-\(UUID().uuidString).jpg")
                                 defer { try? FileManager.default.removeItem(at: frameURL) }
                                 guard Self.writeJPEG(cgImage, to: frameURL) else { continue }
-                                if let hit = Self.scoreViaONNX(
+                                switch Self.scoreViaONNX(
                                     imagePath: frameURL.path,
-                                    stdin: stdinPipe.fileHandleForWriting,
-                                    reader: reader),
-                                    top == nil || hit.score > top!.score
+                                    stdin: session.stdinPipe.fileHandleForWriting,
+                                    reader: reader)
                                 {
-                                    top = (hit.label, hit.score, ts)
+                                case .scored(let label, let score):
+                                    if top == nil || score > top!.score {
+                                        top = (label, score, ts)
+                                    }
+                                case .skipped:
+                                    continue
+                                case .transportFailed:
+                                    if Task.isCancelled || session.isCancelled { throw CancellationError() }
+                                    throw ScanFailure.runtimeError("ONNX scorer stopped responding for \(modelRawID).")
                                 }
                             }
                         } else {
@@ -441,12 +452,18 @@ final class NSFWContentScanner {
                                 continue
                             }
                             defer { if let cleanupURL { try? FileManager.default.removeItem(at: cleanupURL) } }
-                            if let hit = Self.scoreViaONNX(
+                            switch Self.scoreViaONNX(
                                 imagePath: targetPath,
-                                stdin: stdinPipe.fileHandleForWriting,
+                                stdin: session.stdinPipe.fileHandleForWriting,
                                 reader: reader)
                             {
-                                top = (hit.label, hit.score, nil)
+                            case .scored(let label, let score):
+                                top = (label, score, nil)
+                            case .skipped:
+                                break
+                            case .transportFailed:
+                                if Task.isCancelled || session.isCancelled { throw CancellationError() }
+                                throw ScanFailure.runtimeError("ONNX scorer stopped responding for \(modelRawID).")
                             }
                         }
 
@@ -465,11 +482,16 @@ final class NSFWContentScanner {
                         continuation.yield((idx + 1, item.url.lastPathComponent, candidate))
                     }
                     continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in worker.cancel() }
+            continuation.onTermination = { _ in
+                session.cancel()
+                worker.cancel()
+            }
         }
 
         for try await (done, fileName, candidate) in stream {
@@ -484,27 +506,33 @@ final class NSFWContentScanner {
         }
     }
 
+    private enum ONNXScoreResult {
+        case scored(label: String, score: Double)
+        case skipped
+        case transportFailed
+    }
+
     private nonisolated static func scoreViaONNX(
         imagePath: String,
         stdin: FileHandle,
         reader: LineReader
-    ) -> (label: String, score: Double)? {
-        guard let req = try? JSONSerialization.data(withJSONObject: ["path": imagePath]) else { return nil }
+    ) -> ONNXScoreResult {
+        guard let req = try? JSONSerialization.data(withJSONObject: ["path": imagePath]) else { return .skipped }
         var line = req
         line.append(0x0A)
         do {
             try stdin.write(contentsOf: line)
         } catch {
-            return nil
+            return .transportFailed
         }
-        guard let respLine = reader.readLine(),
-            let respData = respLine.data(using: .utf8),
+        guard let respLine = reader.readLine(timeout: 30) else { return .transportFailed }
+        guard let respData = respLine.data(using: .utf8),
             let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
             (json["ok"] as? Bool) == true,
             let score = json["score"] as? Double
-        else { return nil }
+        else { return .skipped }
         let label = (json["label"] as? String) ?? "Sensitive"
-        return (label, score)
+        return .scored(label: label, score: score)
     }
 
     private nonisolated static func writeJPEG(_ image: CGImage, to url: URL) -> Bool {
@@ -514,24 +542,224 @@ final class NSFWContentScanner {
         return CGImageDestinationFinalize(dest)
     }
 
-    private final class LineReader: @unchecked Sendable {
-        private let handle: FileHandle
-        private var buffer = Data()
+    private final class ONNXSession: @unchecked Sendable {
+        let process: Process
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        private let lock = NSLock()
+        private let exitSemaphore = DispatchSemaphore(value: 0)
+        private var cancelReadFD: Int32 = -1
+        private var cancelWriteFD: Int32 = -1
+        private var started = false
+        private var cancelled = false
+        private var exited = false
 
-        init(handle: FileHandle) {
-            self.handle = handle
+        var readCancelFD: Int32 {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelReadFD
         }
 
-        func readLine() -> String? {
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        private var hasExited: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return exited
+        }
+
+        init(pythonURL: URL, scriptURL: URL, modelRawID: String, onnxURL: URL) {
+            let proc = Process()
+            proc.executableURL = pythonURL
+            proc.arguments = [scriptURL.path, modelRawID, onnxURL.path]
+            let parentEnv = ProcessInfo.processInfo.environment
+            var env: [String: String] = ["PYTHONUNBUFFERED": "1"]
+            for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
+                if let value = parentEnv[key] { env[key] = value }
+            }
+            proc.environment = env
+            proc.standardInput = stdinPipe
+            proc.standardOutput = stdoutPipe
+            proc.standardError = FileHandle.nullDevice
+            self.process = proc
+
+            // Avoid SIGPIPE killing the host app if the Python worker exits mid-write.
+            _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            let outFD = stdoutPipe.fileHandleForReading.fileDescriptor
+            let outFlags = fcntl(outFD, F_GETFL)
+            if outFlags >= 0 { _ = fcntl(outFD, F_SETFL, outFlags | O_NONBLOCK) }
+
+            var fds: [Int32] = [-1, -1]
+            if Darwin.pipe(&fds) == 0 {
+                _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+                _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+                let readFlags = fcntl(fds[0], F_GETFL)
+                if readFlags >= 0 { _ = fcntl(fds[0], F_SETFL, readFlags | O_NONBLOCK) }
+                cancelReadFD = fds[0]
+                cancelWriteFD = fds[1]
+            }
+
+            proc.terminationHandler = { [weak self] _ in
+                guard let self else { return }
+                self.lock.lock()
+                self.exited = true
+                self.lock.unlock()
+                self.exitSemaphore.signal()
+            }
+        }
+
+        func launch() throws -> Bool {
+            lock.lock()
+            guard !cancelled else {
+                lock.unlock()
+                return false
+            }
+            do {
+                try process.run()
+                started = true
+                lock.unlock()
+                return true
+            } catch {
+                lock.unlock()
+                throw error
+            }
+        }
+
+        func cancel() {
+            lock.lock()
+            guard !cancelled else {
+                lock.unlock()
+                return
+            }
+            cancelled = true
+            let writeFD = cancelWriteFD
+            cancelWriteFD = -1
+            let shouldTerminate = started && !exited
+            lock.unlock()
+
+            if writeFD >= 0 { Darwin.close(writeFD) }
+            if shouldTerminate, process.isRunning {
+                process.terminate()
+            }
+        }
+
+        func reap() {
+            let didStart: Bool
+            let wasCancelled: Bool
+            lock.lock()
+            didStart = started
+            wasCancelled = cancelled
+            lock.unlock()
+
+            if didStart && !wasCancelled {
+                try? stdinPipe.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"quit\"}\n".utf8))
+            }
+            try? stdinPipe.fileHandleForWriting.close()
+
+            if didStart {
+                if !hasExited && exitSemaphore.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+                    if !hasExited && process.isRunning {
+                        process.terminate()
+                    }
+                    if !hasExited && exitSemaphore.wait(timeout: .now() + .milliseconds(500)) == .timedOut {
+                        let pid = process.processIdentifier
+                        if !hasExited && process.isRunning && pid > 1 {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                }
+                process.waitUntilExit()
+            }
+
+            try? stdoutPipe.fileHandleForReading.close()
+            lock.lock()
+            let readFD = cancelReadFD
+            let writeFD = cancelWriteFD
+            cancelReadFD = -1
+            cancelWriteFD = -1
+            lock.unlock()
+            if writeFD >= 0 { Darwin.close(writeFD) }
+            if readFD >= 0 { Darwin.close(readFD) }
+        }
+    }
+
+    private final class LineReader: @unchecked Sendable {
+        private static let maxLineBytes = 64 * 1024
+        private let handle: FileHandle
+        private let fd: Int32
+        private let cancelFD: Int32
+        private var buffer = Data()
+
+        init(handle: FileHandle, cancelFD: Int32) {
+            self.handle = handle
+            self.fd = handle.fileDescriptor
+            self.cancelFD = cancelFD
+        }
+
+        func readLine(timeout: TimeInterval = 30) -> String? {
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            var scratch = [UInt8](repeating: 0, count: 4096)
             while true {
                 if let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineLength = buffer.distance(from: buffer.startIndex, to: nl)
+                    guard lineLength <= Self.maxLineBytes else {
+                        buffer.removeAll(keepingCapacity: false)
+                        return nil
+                    }
                     let lineData = buffer.subdata(in: buffer.startIndex..<nl)
                     buffer.removeSubrange(buffer.startIndex...nl)
                     return String(data: lineData, encoding: .utf8)
                 }
-                let chunk = handle.availableData
-                if chunk.isEmpty { return nil }
-                buffer.append(chunk)
+                if buffer.count >= Self.maxLineBytes || Task.isCancelled {
+                    return nil
+                }
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { return nil }
+                let waitMS = Int32(max(1, min(remaining * 1000.0, 250.0)))
+
+                var fds: [pollfd] = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+                if cancelFD >= 0 {
+                    fds.append(pollfd(fd: cancelFD, events: Int16(POLLIN), revents: 0))
+                }
+                let ready = fds.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    Darwin.poll(buf.baseAddress, nfds_t(buf.count), waitMS)
+                }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return nil
+                }
+                if ready == 0 {
+                    continue
+                }
+                if fds.count > 1 && fds[1].revents != 0 {
+                    return nil
+                }
+                if fds[0].revents & Int16(POLLNVAL) != 0 {
+                    return nil
+                }
+                if fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR) != 0 {
+                    let count = scratch.withUnsafeMutableBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return -1 }
+                        return Darwin.read(fd, base, raw.count)
+                    }
+                    if count > 0 {
+                        if buffer.count + count > Self.maxLineBytes {
+                            buffer.removeAll(keepingCapacity: false)
+                            return nil
+                        }
+                        buffer.append(contentsOf: scratch[0..<count])
+                    } else if count == 0 {
+                        return nil
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                        continue
+                    } else {
+                        return nil
+                    }
+                }
             }
         }
     }
@@ -550,16 +778,24 @@ final class NSFWContentScanner {
             compiledURL = modelURL
         }
         let kind = modelID.kind
-        let stream = AsyncThrowingStream<(Int, Candidate?), Error> { continuation in
+        let stream = AsyncThrowingStream<(Int, String?, Candidate?), Error> { continuation in
             let worker = Task.detached(priority: .utility) {
                 do {
                     let mlModel = try MLModel(contentsOf: compiledURL)
                     let visionModel = try VNCoreMLModel(for: mlModel)
                     for (idx, item) in mediaFiles.enumerated() {
-                        if Task.isCancelled { break }
-                        let frames = await Self.extractFrames(from: item, maxDimension: 640)
+                        try Task.checkCancellation()
+                        try await Self.waitIfThrottled(restoring: item.url.lastPathComponent) { message in
+                            continuation.yield((idx, message, nil))
+                        }
+                        continuation.yield((idx, item.url.lastPathComponent, nil))
+                        let frames = FrameReader(item: item, maxDimension: 640)
                         var top: (String, Double, Int64?)?
-                        for (image, ts) in frames {
+                        while let (image, ts) = await frames.next() {
+                            try Task.checkCancellation()
+                            try await Self.waitIfThrottled(restoring: item.url.lastPathComponent) { message in
+                                continuation.yield((idx, message, nil))
+                            }
                             if let hit = Self.classifyWithCoreML(
                                 image: image, visionModel: visionModel, kind: kind)
                             {
@@ -580,8 +816,10 @@ final class NSFWContentScanner {
                                 timestampMS: best.2,
                                 identity: item.identity)
                         }
-                        continuation.yield((idx + 1, candidate))
+                        continuation.yield((idx + 1, item.url.lastPathComponent, candidate))
                     }
+                    continuation.finish()
+                } catch is CancellationError {
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -590,10 +828,11 @@ final class NSFWContentScanner {
             continuation.onTermination = { _ in worker.cancel() }
         }
 
-        for try await (done, candidate) in stream {
+        for try await (done, fileName, candidate) in stream {
             try Task.checkCancellation()
             guard self.generation == ticket else { return }
             self.status.scannedCount = done
+            if let fileName { self.status.currentFileName = fileName }
             if let candidate {
                 self.status.candidates.append(candidate)
                 self.status.candidates.sort { $0.score > $1.score }
@@ -728,52 +967,155 @@ final class NSFWContentScanner {
         return found
     }
 
-    private nonisolated static func extractFrames(
-        from item: MediaFile,
-        maxDimension: Int
-    ) async -> [(CGImage, Int64?)] {
-        guard ContentFileIdentity.read(at: item.url) == item.identity else { return [] }
-        if !item.isVideo {
-            guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil) else { return [] }
-            let opts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxDimension
-            ]
-            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
-                return []
+    private nonisolated static func throttleReason() -> String? {
+        let info = ProcessInfo.processInfo
+        if info.isLowPowerModeEnabled {
+            return "Paused briefly — Low Power Mode is enabled."
+        }
+        if info.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            return "Paused briefly — Mac is running warm."
+        }
+        return nil
+    }
+
+    private func waitIfThrottled(ticket: UInt64, restoring fileName: String) async throws {
+        var didPause = false
+        while let message = Self.throttleReason() {
+            didPause = true
+            try Task.checkCancellation()
+            guard generation == ticket else { throw CancellationError() }
+            status.currentFileName = message
+            try await Task.sleep(for: .seconds(2))
+        }
+        if didPause, generation == ticket {
+            status.currentFileName = fileName
+        }
+    }
+
+    private nonisolated static func waitIfThrottled(
+        restoring fileName: String,
+        onStatus: (String) -> Void
+    ) async throws {
+        var didPause = false
+        while let message = throttleReason() {
+            didPause = true
+            try Task.checkCancellation()
+            onStatus(message)
+            try await Task.sleep(for: .seconds(2))
+        }
+        if didPause {
+            onStatus(fileName)
+        }
+    }
+
+    /// Streams one decoded frame at a time so long videos never buffer up to 40 CGImages in memory.
+    private actor FrameReader {
+        private final class FrameGenerator: @unchecked Sendable {
+            private let generator: AVAssetImageGenerator
+
+            init(asset: AVURLAsset, maxDimension: Int) {
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 0.3, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 0.3, preferredTimescale: 600)
+                self.generator = gen
             }
-            return [(cg, nil)]
+
+            func frame(at target: CMTime) async -> (CGImage, CMTime)? {
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        generator.generateCGImageAsynchronously(for: target) { image, actualTime, _ in
+                            if let image {
+                                continuation.resume(returning: (image, actualTime))
+                            } else {
+                                continuation.resume(returning: nil)
+                            }
+                        }
+                    }
+                } onCancel: {
+                    self.cancel()
+                }
+            }
+
+            func cancel() {
+                generator.cancelAllCGImageGeneration()
+            }
         }
 
-        let asset = AVURLAsset(url: item.url, options: [
-            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
-        ])
-        guard let duration = try? await asset.load(.duration),
-            duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0
-        else { return [] }
+        private let item: MediaFile
+        private let maxDimension: Int
+        private var generator: FrameGenerator?
+        private var totalSec: Double = 0
+        private var stepSec: Double = 0
+        private var cursor: Double = 0
+        private var frameCount = 0
+        private var initialized = false
+        private var finished = false
 
-        let totalSec = duration.seconds
-        // Sample short videos (<= 60s) more densely every 1.5s so brief scenes aren't missed.
-        let stepSec: Double = totalSec <= 60 ? 1.5 : max(3.0, totalSec / 60.0)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.3, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.3, preferredTimescale: 600)
-
-        var frames: [(CGImage, Int64?)] = []
-        var cursor = min(0.5, totalSec * 0.25)
-        while cursor < totalSec && frames.count < 40 {
-            if Task.isCancelled { break }
-            let target = CMTime(seconds: cursor, preferredTimescale: 600)
-            if let result = try? await generator.image(at: target) {
-                let actualMS = Int64((result.actualTime.seconds * 1000).rounded())
-                frames.append((result.image, max(0, actualMS)))
-            }
-            cursor += stepSec
+        init(item: MediaFile, maxDimension: Int) {
+            self.item = item
+            self.maxDimension = maxDimension
         }
-        return frames
+
+        func next() async -> (CGImage, Int64?)? {
+            if finished || Task.isCancelled { return nil }
+            if !initialized {
+                initialized = true
+                guard ContentFileIdentity.read(at: item.url) == item.identity else {
+                    finished = true
+                    return nil
+                }
+                if !item.isVideo {
+                    finished = true
+                    guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil) else { return nil }
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: maxDimension
+                    ]
+                    guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+                        return nil
+                    }
+                    return (cg, nil)
+                }
+
+                let asset = AVURLAsset(url: item.url, options: [
+                    AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+                ])
+                guard let duration = try? await asset.load(.duration),
+                    duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0
+                else {
+                    finished = true
+                    return nil
+                }
+                totalSec = duration.seconds
+                // Sample short videos (<= 60s) more densely every 1.5s so brief scenes aren't missed.
+                stepSec = totalSec <= 60 ? 1.5 : max(3.0, totalSec / 60.0)
+                generator = FrameGenerator(asset: asset, maxDimension: maxDimension)
+                cursor = min(0.5, totalSec * 0.25)
+            }
+
+            guard let generator else {
+                finished = true
+                return nil
+            }
+            while cursor < totalSec && frameCount < 40 {
+                if Task.isCancelled {
+                    finished = true
+                    return nil
+                }
+                let target = CMTime(seconds: cursor, preferredTimescale: 600)
+                cursor += stepSec
+                if let (image, actualTime) = await generator.frame(at: target) {
+                    let actualMS = Int64((actualTime.seconds * 1000).rounded())
+                    frameCount += 1
+                    return (image, max(0, actualMS))
+                }
+            }
+            finished = true
+            return nil
+        }
     }
 
     nonisolated static func cosine(_ a: [Float], _ b: [Float]) -> Double {

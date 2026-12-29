@@ -20,7 +20,11 @@ struct VaultSmartScannerView: View {
     @State private var batchError: String?
     @State private var destinationVault: PrivateVaultService.VaultKind = .hidden
 
-    private var scanner: NSFWContentScanner.Status { mainApp.status.vaultScanner }
+    private var scanner: NSFWContentScanner.Status {
+        var status = mainApp.status.vaultScanner
+        status.candidates = mainApp.vaultScanCandidates
+        return status
+    }
     private var models: NSFWModelManager.Status { mainApp.status.nsfwModels }
     private var vault: PrivateVaultService.Status { mainApp.status.privateVault }
     private var importStatus: VaultImportCoordinator.Progress? { mainApp.status.vaultImport }
@@ -43,7 +47,13 @@ struct VaultSmartScannerView: View {
             .padding(18)
         }
         .disabled(moving)
-        .onAppear { selectedFolderPath = scanner.targetFolderPath }
+        .onAppear {
+            mainApp.setScannerPaneVisible(true)
+            selectedFolderPath = scanner.targetFolderPath
+        }
+        .onDisappear {
+            mainApp.setScannerPaneVisible(false)
+        }
         .onChange(of: scanner.scanID) { _, _ in selectedPaths = [] }
         .onChange(of: scanner.candidates) { _, updated in
             let valid = Set(updated.map(\.path))
@@ -57,7 +67,7 @@ struct VaultSmartScannerView: View {
             HStack(spacing: Theme.Spacing.md) {
                 SettingsSymbolTile(symbol: "viewfinder", tint: .indigo)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: "Scan Folder for Sensitive Media")
+                    Text("Scan Folder for Sensitive Media")
                         .font(.headline)
                     Text("Scans up to 2,000 local images and videos. Nothing moves until you confirm.")
                         .font(.caption)
@@ -74,11 +84,13 @@ struct VaultSmartScannerView: View {
             }
 
             HStack(spacing: Theme.Spacing.sm) {
-                Text(
-                    verbatim: selectedFolderPath.isEmpty
-                        ? "Choose a folder of photos or videos to scan locally."
-                        : selectedFolderPath
-                )
+                Group {
+                    if selectedFolderPath.isEmpty {
+                        Text("Choose a folder of photos or videos to scan locally.")
+                    } else {
+                        Text(verbatim: selectedFolderPath)
+                    }
+                }
                 .font(.caption)
                 .foregroundStyle(selectedFolderPath.isEmpty ? .secondary : .primary)
                 .lineLimit(1)
@@ -105,7 +117,7 @@ struct VaultSmartScannerView: View {
                 .disabled(scanner.isScanning)
 
                 HStack(spacing: 6) {
-                    Text(verbatim: "Sensitivity")
+                    Text("Sensitivity")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Slider(value: $sensitivity, in: 0.20...0.85)
@@ -141,8 +153,7 @@ struct VaultSmartScannerView: View {
                         total: Double(max(1, scanner.totalCount)))
                         .progressViewStyle(.linear)
                     Text(
-                        verbatim:
-                            "Scanning \(scanner.scannedCount.formatted()) / \(scanner.totalCount.formatted()) · \(scanner.currentFileName ?? "")"
+                        "Scanning \(scanner.scannedCount.formatted()) / \(scanner.totalCount.formatted()) · \(scanner.currentFileName ?? "")"
                     )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -162,10 +173,15 @@ struct VaultSmartScannerView: View {
                 }
                 .foregroundStyle(.orange)
             } else if !scanner.isScanning, scanner.scannedCount > 0 {
-                Text(verbatim: "Reviewed \(scanner.scannedCount.formatted()) files. \(scanner.candidates.isEmpty ? "No suggestions left to review." : "Check each suggestion before moving it.")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                let totalCandidates = mainApp.status.vaultScannerCandidateCount
+                Text(
+                    totalCandidates == 0
+                        ? String(localized: "Reviewed \(scanner.scannedCount.formatted()) files. No suggestions left to review.")
+                        : String(localized: "Reviewed \(scanner.scannedCount.formatted()) files. Check each suggestion before moving it.")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
             }
         }
         .padding(16)
@@ -174,34 +190,41 @@ struct VaultSmartScannerView: View {
 
     @ViewBuilder
     private var reviewResultsSection: some View {
-        if !scanner.candidates.isEmpty {
+        let totalCandidates = mainApp.status.vaultScannerCandidateCount
+        if totalCandidates > 0 || !scanner.candidates.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 HStack(spacing: Theme.Spacing.sm) {
-                    Text(verbatim: "Review suggestions (\(scanner.candidates.count.formatted()))")
+                    Text("Review suggestions (\(totalCandidates.formatted()))")
                         .font(.headline)
                         .monospacedDigit()
                     if !selectedPaths.isEmpty {
                         SettingsStatusBadge(
-                            title: "\(selectedPaths.count.formatted()) selected",
+                            title: String(localized: "\(selectedPaths.count.formatted()) selected"),
                             tint: .accentColor,
                             monospaced: true)
                     }
                     Spacer()
-                    Button("Select All") {
+                    Button("Select Page (\(scanner.candidates.count.formatted()))") {
                         selectedPaths = Set(scanner.candidates.map(\.path))
                     }
+                    .disabled(scanner.candidates.isEmpty)
                     Button("Clear Selection") { selectedPaths.removeAll() }
                         .disabled(selectedPaths.isEmpty)
                 }
                 .controlSize(.small)
 
+                VaultPageControls(
+                    first: mainApp.scannerOffset, next: mainApp.scannerNext,
+                    count: mainApp.status.vaultScannerCandidateCount, show: mainApp.showScannerPage)
                 if let progress = importStatus, !progress.isRunning, progress.moved < progress.total {
                     HStack(alignment: .top, spacing: Theme.Spacing.sm) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(
-                                verbatim: "Moved \(progress.moved.formatted()) of \(progress.total.formatted()). \(progress.remaining.formatted()) unmoved item\(progress.remaining == 1 ? "" : "s") stayed below for review."
+                                progress.remaining == 1
+                                    ? String(localized: "Moved \(progress.moved.formatted()) of \(progress.total.formatted()). 1 unmoved item stayed below for review.")
+                                    : String(localized: "Moved \(progress.moved.formatted()) of \(progress.total.formatted()). \(progress.remaining.formatted()) unmoved items stayed below for review.")
                             )
                             .font(.caption.weight(.medium))
                             .monospacedDigit()
@@ -307,7 +330,7 @@ struct VaultSmartScannerView: View {
     private var modelsSection: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack {
-                Text(verbatim: "Optional Local NSFW Models")
+                Text("Optional Local NSFW Models")
                     .font(.headline)
                 Spacer()
                 Button("Refresh") { mainApp.send(.refreshNSFWModels) }
@@ -374,11 +397,11 @@ struct VaultSmartScannerView: View {
             } else if isInstalled {
                 let isReady = isCoreML || isONNX
                 let labelText = isCoreML
-                    ? "Present (Core ML)"
-                    : (isONNX ? "Present (ONNX)" : "Present · size only")
+                    ? String(localized: "Present (Core ML)")
+                    : (isONNX ? String(localized: "Present (ONNX)") : String(localized: "Present · size only"))
                 let helpText = isReady
-                    ? "Detected by file presence in Settings; not digest-verified."
-                    : "Detected by file size on disk. Core ML conversion or ONNX helper is required before scanning."
+                    ? String(localized: "Detected by file presence in Settings; not digest-verified.")
+                    : String(localized: "Detected by file size on disk. Core ML conversion or ONNX helper is required before scanning.")
                 SettingsStatusBadge(
                     title: labelText,
                     systemImage: isReady ? "checkmark.circle" : "doc.badge.gearshape",
@@ -398,15 +421,15 @@ struct VaultSmartScannerView: View {
     private func engineLabel(_ engine: NSFWScanEngine) -> String {
         guard let modelID = engine.nsfwModelID else { return engine.displayName }
         if models.coreMLReady.contains(modelID) {
-            return "\(engine.displayName) (Core ML)"
+            return String(localized: "\(engine.displayName) (Core ML)")
         }
         if models.onnxReady.contains(modelID) {
-            return "\(engine.displayName) (Ready)"
+            return String(localized: "\(engine.displayName) (Ready)")
         }
         if models.installed.contains(modelID) {
-            return "\(engine.displayName) (Needs Core ML)"
+            return String(localized: "\(engine.displayName) (Needs Core ML)")
         }
-        return "\(engine.displayName) (Not downloaded)"
+        return String(localized: "\(engine.displayName) (Not downloaded)")
     }
 
     private func pickFolder() {
@@ -414,7 +437,7 @@ struct VaultSmartScannerView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "Select Folder"
+        panel.prompt = String(localized: "Select Folder")
         NSApp.activate()
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if url.path != selectedFolderPath {
@@ -486,7 +509,7 @@ private struct ScanCandidateCard: View {
                         .padding(.vertical, 2)
                         .background(.pink.opacity(0.85), in: Capsule())
                     if failed {
-                        Text(verbatim: "Check")
+                        Text("Check")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
@@ -508,7 +531,7 @@ private struct ScanCandidateCard: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             HStack {
-                Text(verbatim: "\(Int((candidate.score * 100).rounded()))% match")
+                Text("\(Int((candidate.score * 100).rounded()))% match")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.pink)
                     .monospacedDigit()
@@ -536,16 +559,24 @@ private struct ScanCandidateCard: View {
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(
             failed
-                ? (selected ? "Needs attention, Selected" : "Needs attention, Not selected")
-                : (selected ? "Selected" : "Not selected")
+                ? (selected
+                    ? String(localized: "Needs attention, Selected")
+                    : String(localized: "Needs attention, Not selected"))
+                : (selected
+                    ? String(localized: "Selected")
+                    : String(localized: "Not selected"))
         )
         .accessibilityAction { onToggle() }
-        .task(id: candidate.path) {
+        .task(id: "\(candidate.path)|\(mainApp.status.vaultScannerCandidatesRevision)") {
+            thumbnail = nil
+            let revision = mainApp.status.vaultScannerCandidatesRevision
             guard let data = await mainApp.fetchScanCandidateThumbnail(
                 path: candidate.path,
                 isVideo: candidate.isVideo,
                 timestampMS: candidate.timestampMS),
                 !Task.isCancelled, mainApp.status.privateVault.isUnlocked,
+                revision == mainApp.status.vaultScannerCandidatesRevision,
+                mainApp.vaultScanCandidates.contains(candidate), candidate.isCurrent,
                 let decoded = NSImage(data: data)
             else { return }
             thumbnail = decoded

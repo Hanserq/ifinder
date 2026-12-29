@@ -18,6 +18,9 @@ struct ClipboardItem: Identifiable, Hashable, Sendable {
     let sourceBundleID: String?
     /// When the entry was pinned; pins lead the list and are exempt from pruning.
     let pinnedAt: Date?
+    /// True when `text` holds only a bounded preview and full text lives in SQLite.
+    let isPreviewTruncated: Bool
+    let previewForm: TextForm?
 
     var isPinned: Bool { pinnedAt != nil }
 
@@ -62,7 +65,7 @@ struct ClipboardItem: Identifiable, Hashable, Sendable {
 
     init(
         id: UUID, kind: Kind, text: String?, imagePath: String?, createdAt: Date,
-        sourceBundleID: String?, pinnedAt: Date? = nil
+        sourceBundleID: String?, pinnedAt: Date? = nil, isPreviewTruncated: Bool = false, previewForm: TextForm? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -71,6 +74,8 @@ struct ClipboardItem: Identifiable, Hashable, Sendable {
         self.createdAt = createdAt
         self.sourceBundleID = sourceBundleID
         self.pinnedAt = pinnedAt
+        self.isPreviewTruncated = isPreviewTruncated
+        self.previewForm = previewForm
     }
 
     /// Copy with the two fields the store rewrites; the pin is always stated outright.
@@ -78,7 +83,7 @@ struct ClipboardItem: Identifiable, Hashable, Sendable {
         ClipboardItem(
             id: id, kind: kind, text: text, imagePath: imagePath,
             createdAt: createdAt ?? self.createdAt, sourceBundleID: sourceBundleID,
-            pinnedAt: pinnedAt)
+            pinnedAt: pinnedAt, isPreviewTruncated: isPreviewTruncated, previewForm: previewForm)
     }
 
     /// Case-insensitive substring match: how the store filters without FTS.
@@ -106,6 +111,9 @@ struct ClipboardTextQuery {
 
     func matches(_ value: String?) -> Bool {
         guard var text = value else { return false }
+        if raw.utf8.contains(0) {
+            return text.range(of: raw, options: [.caseInsensitive, .literal]) != nil
+        }
         if let needle, let found = text.withUTF8({ Self.contains($0, needle) }) { return found }
         return text.localizedCaseInsensitiveContains(raw)
     }
@@ -234,6 +242,8 @@ final class ClipboardStore {
     @ObservationIgnored private(set) var captureGeneration = UUID()
     /// The only thing a view observes for search freshness; `items` cannot speak for OCR.
     private var searchRevision = 0
+    /// Bumped on in-place text edits so an open preview reloads changes past the preview cap.
+    private(set) var textRevision = 0
     @ObservationIgnored private(set) var textSearchEnabled = false
     @ObservationIgnored private var textSearchActive = true
     @ObservationIgnored private(set) var textSearchTask: Task<Void, Never>?
@@ -242,6 +252,10 @@ final class ClipboardStore {
     @ObservationIgnored private var textSearchFilter: ClipboardFilter?
     @ObservationIgnored private var textSearchRequest: UUID?
     @ObservationIgnored private var textSearchMatches: [ClipboardItem] = []
+    @ObservationIgnored private(set) var tailSearchTask: Task<Void, Never>?
+    @ObservationIgnored private var tailQuery: String?
+    @ObservationIgnored private var tailHits: Set<UUID> = []
+    @ObservationIgnored private var tailToken = UUID()
 
     var maxAge: TimeInterval = ClipboardRetention.threeMonths.maxAge
     /// Set when `open` discarded an unreadable file; iCloud Sync clears it after merging again.
@@ -255,6 +269,8 @@ final class ClipboardStore {
 
     /// Longest text history holds; a longer copy is skipped, since truncation would lose the tail.
     nonisolated static let maxTextLength = 32_000
+    /// Longest text kept resident per row; longer rows store a preview and fetch full text on demand.
+    nonisolated static let previewLimit = 1024
     nonisolated private static let memoryWindow = 1000
     /// The most unpinned rows any one query answers with, ordinary and OCR-only alike.
     nonisolated private static let searchLimit = 200
@@ -335,6 +351,7 @@ final class ClipboardStore {
     @ObservationIgnored private var loadStmt: OpaquePointer?
     @ObservationIgnored private var windowFloorStmt: OpaquePointer?
     @ObservationIgnored private var searchStmt: OpaquePointer?
+    @ObservationIgnored private var fullTextStmt: OpaquePointer?
     @ObservationIgnored private var deleteByIDStmt: OpaquePointer?
     @ObservationIgnored private var pinStmt: OpaquePointer?
     @ObservationIgnored private var staleImagesStmt: OpaquePointer?
@@ -384,6 +401,7 @@ final class ClipboardStore {
     // Isolated so teardown may touch the main-actor pointers; the release is already on main.
     isolated deinit {
         textSearchTask?.cancel()
+        tailSearchTask?.cancel()
         closeDatabase()
     }
 
@@ -394,7 +412,7 @@ final class ClipboardStore {
         sqlite3_bind_int64(stmt, 1, windowFloor())
         var loaded: [ClipboardItem] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            if let item = Self.row(stmt) { loaded.append(item) }
+            if let item = Self.previewRow(stmt) { loaded.append(item) }
         }
         sqlite3_reset(stmt)
         sqlite3_clear_bindings(stmt)
@@ -420,8 +438,18 @@ final class ClipboardStore {
     }
 
     func addText(_ text: String, sourceBundleID: String?) {
-        if items.first?.kind == .text, items.first?.text == text { return }
-        insert(ClipboardItem(text: text, sourceBundleID: sourceBundleID))
+        if let first = items.first, first.kind == .text {
+            if first.isPreviewTruncated {
+                if text.utf8.count > Self.previewLimit, fullText(for: first.id) == text { return }
+            } else if first.text == text {
+                return
+            }
+        }
+        let fullItem = ClipboardItem(text: text, sourceBundleID: sourceBundleID)
+        let stored = insertStmt.map { Self.bindAndInsert($0, fullItem) } ?? false
+        items.insert(stored ? Self.previewItem(from: fullItem) : fullItem, at: 0)
+        trimWindow()
+        prune()
     }
 
     /// One row per file. Batched, so a multi-file copy prunes once rather than once per file.
@@ -499,15 +527,17 @@ final class ClipboardStore {
             throw .writeFailed
         }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, text, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, text, Int32(text.utf8.count), SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, item.id.uuidString, -1, SQLITE_TRANSIENT)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw .writeFailed }
         guard sqlite3_changes(db) > 0 else { return nil }
         let index = items.firstIndex { $0.id == item.id }
         let current = index.map { items[$0] } ?? item
-        let edited = ClipboardItem(
-            id: current.id, kind: .text, text: text, imagePath: nil, createdAt: current.createdAt,
-            sourceBundleID: current.sourceBundleID, pinnedAt: current.pinnedAt)
+        let edited = Self.previewItem(
+            from: ClipboardItem(
+                id: current.id, kind: .text, text: text, imagePath: nil, createdAt: current.createdAt,
+                sourceBundleID: current.sourceBundleID, pinnedAt: current.pinnedAt))
+        textRevision += 1
         if let index {
             items[index] = edited
         } else {
@@ -627,7 +657,7 @@ final class ClipboardStore {
                 """)
         else { return false }
         sqlite3_bind_text(stmt, 1, item.id.uuidString, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, text, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, text, Int32(text.utf8.count), SQLITE_TRANSIENT)
         let stored = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0
         sqlite3_finalize(stmt)
         guard stored else { return false }
@@ -659,6 +689,24 @@ final class ClipboardStore {
         return sqlite3_step(stmt) == SQLITE_ROW ? Self.row(stmt) : nil
     }
 
+    /// Full stored text from SQLite; nil when the store is closed or the row no longer exists.
+    func fullText(for id: UUID) -> String? {
+        guard let stmt = fullTextStmt else { return nil }
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.columnString(stmt, 0)
+    }
+
+    /// Lossless text for an item; returns nil rather than truncated preview text if lookup fails.
+    func resolvedText(for item: ClipboardItem) -> String? {
+        guard item.kind == .text, item.isPreviewTruncated else { return item.text }
+        return fullText(for: item.id)
+    }
+
     func imageURL(for item: ClipboardItem) -> URL? {
         guard let path = item.imagePath else { return nil }
         return URL(filePath: path, directoryHint: .inferFromPath)
@@ -675,6 +723,7 @@ final class ClipboardStore {
         _ = searchRevision
         let q = query.trimmingCharacters(in: .whitespaces)
         updateTextSearch(q, filter: filter)
+        if tailQuery != q { resetTailSearch() }
         // The filter joins the key: `rows` rebuilds per render, so a query-only memo goes stale.
         if let searchCache, searchCache.query == q, searchCache.filter == filter {
             return searchCache.result
@@ -706,7 +755,12 @@ final class ClipboardStore {
         guard !q.isEmpty else { return orderedItems }
         // Pins are matched in memory: all resident, and the LIMIT would otherwise drop one.
         let matcher = ClipboardTextQuery(q)
-        let ordinary = pinnedItems.filter { matcher.matches($0.text) } + runSearch(matcher).filter { !$0.isPinned }
+        let ordinary: [ClipboardItem]
+        if q.count < 3 || q.utf8.contains(0) || searchStmt == nil {
+            ordinary = matchingRows(orderedItems, matcher)
+        } else {
+            ordinary = matchingRows(pinnedItems, matcher) + runSearch(matcher).filter { !$0.isPinned }
+        }
         guard !textSearchMatches.isEmpty else { return ordinary }
         let ordinaryIDs = Set(ordinary.map(\.id))
         let additional = textSearchMatches.filter { !ordinaryIDs.contains($0.id) }
@@ -723,13 +777,15 @@ final class ClipboardStore {
     private func runSearch(_ matcher: ClipboardTextQuery) -> [ClipboardItem] {
         let q = matcher.raw
         // Trigram FTS needs ≥3 characters; shorter queries filter the in-memory window.
-        guard let stmt = searchStmt, q.count >= 3 else { return fallbackSearch(matcher) }
+        guard let stmt = searchStmt, q.count >= 3, !q.utf8.contains(0) else {
+            return fallbackSearch(matcher)
+        }
         let match = "\"" + q.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-        sqlite3_bind_text(stmt, 1, match, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, match, Int32(match.utf8.count), SQLITE_TRANSIENT)
         var results: [ClipboardItem] = []
         var status = sqlite3_step(stmt)
         while status == SQLITE_ROW {
-            if let item = Self.row(stmt) { results.append(item) }
+            if let item = Self.previewRow(stmt) { results.append(item) }
             status = sqlite3_step(stmt)
         }
         sqlite3_reset(stmt)
@@ -738,6 +794,7 @@ final class ClipboardStore {
     }
 
     private func invalidateSearch(preservingMatches: Bool = false) {
+        resetTailSearch()
         searchCache = nil
         orderedCache = nil
         textSearchTask?.cancel()
@@ -754,6 +811,7 @@ final class ClipboardStore {
     func setTextSearchActive(_ active: Bool) {
         guard textSearchActive != active else { return }
         textSearchActive = active
+        if tailQuery != nil { resetTailSearch(); searchCache = nil; searchRevision += 1 }
         guard textSearchEnabled else { return }
         invalidateSearch()
         searchRevision += 1
@@ -806,10 +864,11 @@ final class ClipboardStore {
             return []
         }
         defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, 250)
         sqlite3_exec(db, "PRAGMA cache_size=-2048", nil, nil, nil)
         sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
         let matcher = ClipboardTextQuery(query)
-        let isShort = query.count < 3
+        let isShort = query.count < 3 || query.utf8.contains(0)
         let kind = filter == .image ? "i.kind = 'image'" : filter == .file ? "i.kind = 'file'" : "1"
         let columns = "i.id, i.kind, i.text, i.image_path, i.created_at, i.source_app, i.pinned_at"
         let sql =
@@ -841,7 +900,7 @@ final class ClipboardStore {
         defer { sqlite3_finalize(stmt) }
         if !isShort {
             let match = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            sqlite3_bind_text(stmt, 1, match, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 1, match, Int32(match.utf8.count), SQLITE_TRANSIENT)
         }
         var matches: [ClipboardItem] = []
         var unpinned = 0
@@ -862,8 +921,84 @@ final class ClipboardStore {
 
     // MARK: - Private
 
+    private func resetTailSearch() {
+        tailSearchTask?.cancel()
+        tailSearchTask = nil
+        tailToken = UUID()
+        tailQuery = nil
+        tailHits.removeAll()
+    }
+
     private func fallbackSearch(_ matcher: ClipboardTextQuery) -> [ClipboardItem] {
-        items.filter { matcher.matches($0.text) }
+        items.filter { matcher.matches($0.text) || ($0.isPreviewTruncated && matcher.matches(fullText(for: $0.id))) }
+    }
+
+    // Render matching previews immediately. Keep small searches synchronous and move large
+    // batches of tail misses to one read-only statement, including pinned rows outside FTS.
+    private func matchingRows(_ rows: [ClipboardItem], _ matcher: ClipboardTextQuery) -> [ClipboardItem] {
+        var found = Set<UUID>()
+        var missing: [UUID] = []
+        for item in rows {
+            if matcher.matches(item.text) { found.insert(item.id) }
+            else if item.isPreviewTruncated { missing.append(item.id) }
+        }
+        if missing.count <= 16 {
+            for id in missing where matcher.matches(fullText(for: id)) { found.insert(id) }
+        } else if !textSearchActive {
+            found.formUnion(Self.tailMatches(in: db, ids: missing, matcher: matcher))
+        } else if tailQuery != matcher.raw {
+            let query = matcher.raw
+            tailQuery = query
+            let token = tailToken
+            let file = dbURL
+            let ids = missing
+            tailSearchTask = Task(priority: .userInitiated) { [weak self] in
+                let worker = Task.detached(priority: .userInitiated) {
+                    Self.tailMatches(file: file, ids: ids, query: query)
+                }
+                let hits = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+                guard !Task.isCancelled, let self, self.tailToken == token, self.tailQuery == query else { return }
+                self.tailSearchTask = nil
+                self.tailHits = hits
+                let previous = self.searchCache
+                self.searchCache = nil
+                self.searchRevision += 1
+                if let previous, previous.query == query {
+                    let current = self.search(query, filter: previous.filter)
+                    self.onSearchResultsChanged?(query, previous.result, current)
+                }
+            }
+        }
+        return rows.filter { found.contains($0.id) || tailHits.contains($0.id) }
+    }
+
+    nonisolated private static func tailMatches(file: URL, ids: [UUID], query: String) -> Set<UUID> {
+        guard !Task.isCancelled else { return [] }
+        var db: OpaquePointer?
+        defer { sqlite3_close_v2(db) }
+        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [] }
+        sqlite3_busy_timeout(db, 250)
+        sqlite3_exec(db, "PRAGMA cache_size=-512", nil, nil, nil)
+        sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        return tailMatches(in: db, ids: ids, matcher: ClipboardTextQuery(query))
+    }
+
+    nonisolated private static func tailMatches(
+        in db: OpaquePointer?, ids: [UUID], matcher: ClipboardTextQuery
+    ) -> Set<UUID> {
+        guard !Task.isCancelled, !ids.isEmpty, let payload = try? JSONEncoder().encode(ids) else { return [] }
+        guard let stmt = prepare("SELECT id, text FROM items WHERE id IN (SELECT value FROM json_each(?))", in: db)
+        else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        let json = String(decoding: payload, as: UTF8.self)
+        sqlite3_bind_text(stmt, 1, json, Int32(json.utf8.count), SQLITE_TRANSIENT)
+        var result = Set<UUID>()
+        while !Task.isCancelled, sqlite3_step(stmt) == SQLITE_ROW {
+            if matcher.matches(columnString(stmt, 1)), let raw = columnString(stmt, 0), let id = UUID(uuidString: raw) {
+                result.insert(id)
+            }
+        }
+        return result
     }
 
     private var orderedItems: [ClipboardItem] {
@@ -949,7 +1084,7 @@ final class ClipboardStore {
         sqlite3_bind_text(stmt, 1, item.id.uuidString, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, item.kind.rawValue, -1, SQLITE_TRANSIENT)
         if let text = item.text {
-            sqlite3_bind_text(stmt, 3, text, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, text, Int32(text.utf8.count), SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 3)
         }
@@ -1034,7 +1169,9 @@ final class ClipboardStore {
         guard
             sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
                 == SQLITE_OK,
-            sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
+            sqlite3_exec(
+                db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048;",
+                nil, nil, nil)
                 == SQLITE_OK,
             sqlite3_exec(db, Self.schema, nil, nil, nil) == SQLITE_OK
         else { return false }
@@ -1043,7 +1180,10 @@ final class ClipboardStore {
         // Two indexed branches, deliberately not one OR. See docs/features/clipboard.md#store.
         loadStmt = prepare(
             """
-            SELECT id, kind, text, image_path, created_at, source_app, pinned_at FROM (
+            SELECT id, kind,
+              CASE WHEN kind = 'text' THEN substr(CAST(text AS BLOB), 1, \((Self.previewLimit + 1) * 4)) ELSE text END,
+              image_path, created_at, source_app, pinned_at
+            FROM (
               SELECT rowid AS rid, * FROM items WHERE rowid >= ?1
               UNION ALL
               SELECT rowid AS rid, * FROM items WHERE pinned_at IS NOT NULL AND rowid < ?1
@@ -1053,12 +1193,15 @@ final class ClipboardStore {
             "SELECT rowid FROM items WHERE pinned_at IS NULL ORDER BY rowid DESC LIMIT 1 OFFSET ?")
         searchStmt = prepare(
             """
-            SELECT i.id, i.kind, i.text, i.image_path, i.created_at, i.source_app, i.pinned_at
+            SELECT i.id, i.kind,
+              CASE WHEN i.kind = 'text' THEN substr(CAST(i.text AS BLOB), 1, \((Self.previewLimit + 1) * 4)) ELSE i.text END,
+              i.image_path, i.created_at, i.source_app, i.pinned_at
             FROM (
               SELECT rowid FROM items_fts WHERE items_fts MATCH ?
               ORDER BY rowid DESC LIMIT \(Self.searchLimit)
             ) f JOIN items i ON i.rowid = f.rowid ORDER BY f.rowid DESC
             """)
+        fullTextStmt = prepare("SELECT text FROM items WHERE id = ?")
         deleteByIDStmt = prepare("DELETE FROM items WHERE id = ?")
         // Only ever sets a stamp: unpinning rewrites the whole row so it leads the history again.
         pinStmt = prepare("UPDATE items SET pinned_at = ? WHERE id = ?")
@@ -1069,8 +1212,8 @@ final class ClipboardStore {
             """)
         deleteStaleStmt = prepare("DELETE FROM items WHERE created_at < ? AND pinned_at IS NULL")
         return insertStmt != nil && loadStmt != nil && windowFloorStmt != nil && searchStmt != nil
-            && deleteByIDStmt != nil && pinStmt != nil && staleImagesStmt != nil
-            && deleteStaleStmt != nil
+            && fullTextStmt != nil && deleteByIDStmt != nil && pinStmt != nil
+            && staleImagesStmt != nil && deleteStaleStmt != nil
     }
 
     private func prepare(_ sql: String) -> OpaquePointer? {
@@ -1085,13 +1228,14 @@ final class ClipboardStore {
 
     private func closeDatabase() {
         [
-            insertStmt, loadStmt, windowFloorStmt, searchStmt, deleteByIDStmt, pinStmt,
-            staleImagesStmt, deleteStaleStmt
+            insertStmt, loadStmt, windowFloorStmt, searchStmt, fullTextStmt, deleteByIDStmt,
+            pinStmt, staleImagesStmt, deleteStaleStmt
         ].forEach { sqlite3_finalize($0) }
         insertStmt = nil
         loadStmt = nil
         windowFloorStmt = nil
         searchStmt = nil
+        fullTextStmt = nil
         deleteByIDStmt = nil
         pinStmt = nil
         staleImagesStmt = nil
@@ -1341,6 +1485,65 @@ final class ClipboardStore {
             result = sqlite3_step(stmt)
         }
         return result == SQLITE_DONE
+    }
+
+    nonisolated private static func previewRow(_ stmt: OpaquePointer?) -> ClipboardItem? {
+        guard let idString = columnString(stmt, 0), let id = UUID(uuidString: idString),
+            let kindString = columnString(stmt, 1),
+            let kind = ClipboardItem.Kind(rawValue: kindString)
+        else { return nil }
+        let rawText = columnString(stmt, 2)
+        let text: String?
+        let truncated: Bool
+        if kind == .text, let rawText {
+            let preview = previewText(rawText, scalarLength: rawText.unicodeScalars.count)
+            text = preview.text
+            truncated = preview.truncated
+        } else {
+            text = rawText
+            truncated = false
+        }
+        return ClipboardItem(
+            id: id, kind: kind, text: text, imagePath: columnString(stmt, 3),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+            sourceBundleID: columnString(stmt, 5), pinnedAt: columnDate(stmt, 6),
+            isPreviewTruncated: truncated,
+            previewForm: truncated ? rawText.map(ClipboardItem.classify) : nil)
+    }
+
+    nonisolated private static func previewItem(from item: ClipboardItem) -> ClipboardItem {
+        guard item.kind == .text, let text = item.text, text.utf8.count > previewLimit else {
+            return item
+        }
+        let scalarCount = text.unicodeScalars.count
+        guard scalarCount > previewLimit else { return item }
+        let preview = previewText(text, scalarLength: scalarCount)
+        return ClipboardItem(
+            id: item.id, kind: item.kind, text: preview.text, imagePath: item.imagePath,
+            createdAt: item.createdAt, sourceBundleID: item.sourceBundleID,
+            pinnedAt: item.pinnedAt, isPreviewTruncated: preview.truncated, previewForm: ClipboardItem.classify(text))
+    }
+
+    /// Cuts on a Character boundary within `previewLimit` scalars so emoji/ZWJ clusters stay intact.
+    nonisolated private static func previewText(
+        _ raw: String, scalarLength: Int
+    ) -> (text: String, truncated: Bool) {
+        guard scalarLength > previewLimit else { return (raw, false) }
+        var end = raw.startIndex
+        var scalars = 0
+        var chars = 0
+        while end < raw.endIndex, chars < previewLimit {
+            let next = raw.index(after: end)
+            let step = raw[end..<next].unicodeScalars.count
+            if scalars + step > previewLimit { break }
+            scalars += step
+            chars += 1
+            end = next
+        }
+        if end == raw.startIndex {
+            return (String(raw.unicodeScalars.prefix(previewLimit)), true)
+        }
+        return (String(raw[..<end]), true)
     }
 
     nonisolated private static func row(_ stmt: OpaquePointer?) -> ClipboardItem? {

@@ -17,7 +17,7 @@ enum SetupFeature: Hashable, Codable, Sendable {
         case .customCommand: return .customCommands
         case .app: return .pane(.applications)
         case .settingsPane: return .pane(.systemSettings)
-        case .systemAction: return .pane(.systemActions)
+        case .systemAction, .moodMode: return .pane(.systemActions)
         case .quicklink: return .pane(.quicklinks)
         case .quickAction: return .pane(.quickActions)
         case .appleShortcut: return .pane(.appleShortcuts)

@@ -7,55 +7,55 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder verwendet die Automation für Systemaktionen, die du ausführst, und um die Wiedergabe anzuzeigen und zu steuern, wenn du Musik oder Spotify verbindest."
+            "value" : "iFinder nutzt die Automation für Systemaktionen, die Wiedergabesteuerung in Musik und Spotify sowie für die Finder-Auswahl bei Bild- und PDF-Aktionen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder uses automation for system actions you run and to show and control playback when you connect Music or Spotify."
+            "value" : "iFinder uses automation to run system actions, control playback in Music or Spotify, and read your Finder selection for image and PDF actions."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder usa la automatización para ejecutar las acciones del sistema que solicitas y para mostrar y controlar la reproducción cuando conectas Música o Spotify."
+            "value" : "iFinder usa la automatización para ejecutar acciones del sistema, controlar la reproducción en Música o Spotify y leer la selección del Finder para acciones de imágenes y PDF."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder utilise l’automatisation pour les actions système que vous lancez et pour afficher et contrôler la lecture lorsque vous connectez Musique ou Spotify."
+            "value" : "iFinder utilise l’automatisation pour exécuter des actions système, contrôler la lecture dans Musique ou Spotify et lire votre sélection dans le Finder pour les opérations sur les images et les PDF."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder はオートメーションを使って、指定されたシステムアクションを実行し、ミュージックまたは Spotify に接続したときに再生情報の表示と再生の操作を行います。"
+            "value" : "iFinder はオートメーションを使用して、システム操作、ミュージックや Spotify の再生制御、画像や PDF の操作に必要な Finder の選択項目の読み取りを行います。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder는 사용자가 실행하는 시스템 동작과 음악 앱 또는 Spotify 연결 시 재생 정보 표시 및 제어에 자동화를 사용합니다."
+            "value" : "iFinder는 자동화를 통해 시스템 동작을 실행하고, 음악 앱이나 Spotify의 재생을 제어하며, 이미지 및 PDF 작업을 위해 Finder에서 선택한 항목을 읽습니다."
           }
         },
         "pt" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O iFinder usa a automação para as ações do sistema que você executa e para mostrar e controlar a reprodução ao conectar o app Música ou o Spotify."
+            "value" : "O iFinder usa a automação para executar ações do sistema, controlar a reprodução no app Música ou Spotify e ler sua seleção no Finder para ações com imagens e PDFs."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder использует автоматизацию для выполнения выбранных вами системных действий, а также для отображения и управления воспроизведением при подключении приложения «Музыка» или Spotify."
+            "value" : "iFinder использует автоматизацию для выполнения системных действий, управления воспроизведением в «Музыке» или Spotify и чтения выделенных в Finder файлов при работе с изображениями и PDF."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder 使用自动化来执行你选择的系统操作，并在连接「音乐」或 Spotify 后显示播放信息和控制播放。"
+            "value" : "iFinder 使用自动化来执行系统操作、控制「音乐」或 Spotify 的播放，以及在处理图像和 PDF 时读取你在「访达」中选择的项目。"
           }
         }
       }
@@ -66,55 +66,55 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder greift nur auf Bluetooth zu, wenn du die Aktion „Bluetooth umschalten“ ausführst."
+            "value" : "iFinder nutzt Bluetooth, um gekoppelte Geräte und deren Akkustand anzuzeigen, Verbindungen zu verwalten und Bluetooth ein- oder auszuschalten."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder uses Bluetooth access only when you run the Toggle Bluetooth action."
+            "value" : "iFinder uses Bluetooth to list paired devices, show battery levels, connect or disconnect devices, and turn Bluetooth on or off."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder solo accede a Bluetooth cuando ejecutas la acción de activar o desactivar Bluetooth."
+            "value" : "iFinder usa Bluetooth para mostrar los dispositivos enlazados y su batería, conectarlos o desconectarlos y activar o desactivar Bluetooth."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder accède au Bluetooth uniquement lorsque vous lancez l’action d’activation ou de désactivation du Bluetooth."
+            "value" : "iFinder utilise Bluetooth pour afficher les appareils jumelés et leur batterie, les connecter ou les déconnecter, et activer ou désactiver Bluetooth."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinderは、Bluetoothの切り替えアクションを実行したときのみBluetoothにアクセスします。"
+            "value" : "iFinder は Bluetooth を使用して、ペアリング済みのデバイスとバッテリー残量を表示し、デバイスの接続や切断、Bluetooth のオンとオフの切り替えを行います。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder는 Bluetooth 전환 동작을 실행할 때에만 Bluetooth에 접근합니다."
+            "value" : "iFinder는 Bluetooth를 사용해 페어링된 기기와 배터리 잔량을 표시하고, 기기를 연결하거나 연결 해제하고, Bluetooth를 켜거나 끕니다."
           }
         },
         "pt" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O iFinder acessa o Bluetooth apenas quando você executa a ação de ativar ou desativar o Bluetooth."
+            "value" : "O iFinder usa o Bluetooth para listar dispositivos emparelhados, mostrar o nível da bateria, conectar ou desconectar dispositivos e ativar ou desativar o Bluetooth."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder обращается к Bluetooth только при запуске действия переключения Bluetooth."
+            "value" : "iFinder использует Bluetooth для отображения сопряжённых устройств и уровня их заряда, подключения и отключения устройств, а также включения и выключения Bluetooth."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iFinder 仅在你运行切换蓝牙操作时访问蓝牙。"
+            "value" : "iFinder 使用蓝牙列出已配对的设备、显示电量、连接或断开设备，以及打开或关闭蓝牙。"
           }
         }
       }

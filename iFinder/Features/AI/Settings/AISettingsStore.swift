@@ -148,31 +148,92 @@ final class AISettingsStore {
         }
     }
 
-    /// Adopts what another process stored; a tool whose launch moved is checked again.
+    /// Adopts what another process stored without triggering fallback selection or persisting defaults.
     func reload() {
-        let stored = AISettingsStore(
-            defaults: defaults, environmentStore: environmentStore,
-            isAppleIntelligenceAvailable: isAppleIntelligenceAvailable)
-        for kind in InstalledAIKind.allCases where stored.override(for: kind) != override(for: kind) {
+        let stored = RawSnapshot(defaults: defaults)
+        for kind in InstalledAIKind.allCases
+        where (stored.installedOverrides[kind] ?? InstalledAIOverride()) != override(for: kind) {
             noteLaunchChanged(for: kind)
         }
-        adopt(\.installedOverrides, from: stored)
-        adopt(\.connections, from: stored)
-        adopt(\.defaultModel, from: stored)
-        adopt(\.webSearchEnabled, from: stored)
-        adopt(\.choicesEnabled, from: stored)
-        adopt(\.expandsReasoning, from: stored)
-        adopt(\.usageMenuBarEnabled, from: stored)
-        adopt(\.usageAlertsEnabled, from: stored)
-        adopt(\.systemPrompt, from: stored)
-        adopt(\.systemPromptEnabled, from: stored)
-        adopt(\.retention, from: stored)
-        adopt(\.opensTo, from: stored)
-        adopt(\.newChatAfter, from: stored)
-        adopt(\.toolRounds, from: stored)
-        adopt(\.shownModels, from: stored)
-        adopt(\.disabledRoutes, from: stored)
-        adopt(\.enabledInstalledProviders, from: stored)
+        adopt(\.installedOverrides, stored.installedOverrides)
+        adopt(\.connections, stored.connections)
+        adopt(\.defaultModel, stored.defaultModel)
+        adopt(\.webSearchEnabled, stored.webSearchEnabled)
+        adopt(\.choicesEnabled, stored.choicesEnabled)
+        adopt(\.expandsReasoning, stored.expandsReasoning)
+        adopt(\.usageMenuBarEnabled, stored.usageMenuBarEnabled)
+        adopt(\.usageAlertsEnabled, stored.usageAlertsEnabled)
+        adopt(\.systemPrompt, stored.systemPrompt)
+        adopt(\.systemPromptEnabled, stored.systemPromptEnabled)
+        adopt(\.retention, stored.retention)
+        adopt(\.opensTo, stored.opensTo)
+        adopt(\.newChatAfter, stored.newChatAfter)
+        adopt(\.toolRounds, stored.toolRounds)
+        adopt(\.shownModels, stored.shownModels)
+        adopt(\.disabledRoutes, stored.disabledRoutes)
+        adopt(\.enabledInstalledProviders, stored.enabledInstalledProviders)
+    }
+
+    @MainActor
+    private struct RawSnapshot {
+        let installedOverrides: [InstalledAIKind: InstalledAIOverride]
+        let connections: [AIConnection]
+        let defaultModel: AIModelSelection?
+        let webSearchEnabled: Bool
+        let choicesEnabled: Bool
+        let expandsReasoning: Bool
+        let usageMenuBarEnabled: Bool
+        let usageAlertsEnabled: Bool
+        let systemPrompt: String
+        let systemPromptEnabled: Bool
+        let retention: AIRetention
+        let opensTo: AIOpensTo
+        let newChatAfter: AINewChatAfter
+        let toolRounds: AIToolRounds
+        let shownModels: [String: [String]]
+        let disabledRoutes: Set<String>
+        let enabledInstalledProviders: Set<InstalledAIKind>
+
+        init(defaults: UserDefaults) {
+            installedOverrides = AISettingsStore.decodeInstalledOverrides(
+                defaults.data(forKey: AppSettingsKey.aiInstalledOverrides.rawValue))
+            connections = AISettingsStore.decodeConnections(
+                defaults.data(forKey: AppSettingsKey.aiConnections.rawValue))
+            defaultModel = AISettingsStore.decodeDefaultModel(
+                defaults.data(forKey: AppSettingsKey.aiDefaultModel.rawValue))
+            webSearchEnabled =
+                defaults.object(forKey: AppSettingsKey.aiWebSearch.rawValue) as? Bool ?? false
+            choicesEnabled =
+                defaults.object(forKey: AppSettingsKey.aiChoices.rawValue) as? Bool ?? true
+            expandsReasoning =
+                defaults.object(forKey: AppSettingsKey.aiExpandsReasoning.rawValue) as? Bool ?? false
+            usageMenuBarEnabled = defaults.bool(forKey: AppSettingsKey.aiUsageMenuBar.rawValue)
+            usageAlertsEnabled =
+                defaults.object(forKey: AppSettingsKey.aiUsageAlerts.rawValue) as? Bool ?? true
+            systemPrompt = defaults.string(forKey: AppSettingsKey.aiSystemPrompt.rawValue) ?? ""
+            systemPromptEnabled =
+                defaults.object(forKey: AppSettingsKey.aiSystemPromptEnabled.rawValue) as? Bool ?? true
+            retention =
+                AIRetention(rawValue: defaults.integer(forKey: AppSettingsKey.aiRetention.rawValue))
+                ?? .forever
+            opensTo =
+                AIOpensTo(rawValue: defaults.integer(forKey: AppSettingsKey.aiOpensTo.rawValue))
+                ?? .recent
+            newChatAfter =
+                AINewChatAfter(
+                    rawValue: defaults.integer(forKey: AppSettingsKey.aiNewChatAfter.rawValue))
+                ?? .fiveMinutes
+            toolRounds =
+                AIToolRounds(rawValue: defaults.integer(forKey: AppSettingsKey.aiToolRounds.rawValue))
+                ?? .twentyFive
+            shownModels =
+                defaults.dictionary(forKey: AppSettingsKey.aiShownModels.rawValue)
+                as? [String: [String]] ?? [:]
+            disabledRoutes = Set(
+                defaults.stringArray(forKey: AppSettingsKey.aiDisabledRoutes.rawValue) ?? [])
+            enabledInstalledProviders = AISettingsStore.decodeEnabledInstalledProviders(
+                defaults.data(forKey: AppSettingsKey.aiInstalledProviders.rawValue))
+        }
     }
 
     /// A Keychain variable can change while every stored name stays the same.
@@ -181,9 +242,8 @@ final class AISettingsStore {
     }
 
     private func adopt<Value: Equatable>(
-        _ property: ReferenceWritableKeyPath<AISettingsStore, Value>, from stored: AISettingsStore
+        _ property: ReferenceWritableKeyPath<AISettingsStore, Value>, _ value: Value
     ) {
-        let value = stored[keyPath: property]
         if self[keyPath: property] != value { self[keyPath: property] = value }
     }
 

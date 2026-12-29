@@ -9,6 +9,7 @@ nonisolated enum PrivateVaultCrypto {
     static let formatVersion: UInt32 = 1
     static let chunkSize = 4 * 1024 * 1024
     static let headerByteCount = 4 + 4 + 4 + 12 // magic + version + chunkSize + baseNonce
+    static let maximumFrameBytes = 64 * 1024 * 1024 + 1024
 
     struct FileIntegrity: Equatable, Sendable {
         let byteSize: Int64
@@ -252,14 +253,23 @@ nonisolated enum PrivateVaultCrypto {
         using key: SymmetricKey,
         maxBytes: Int64 = 64 * 1024 * 1024
     ) throws -> Data {
+        guard maxBytes >= 0 else { throw CryptoError.corruptChunk }
         let reader = try regularReader(at: sourceURL)
         defer { try? reader.close() }
-        let (baseNonce, _) = try readHeader(from: reader)
+        let (baseNonce, storedChunkSize) = try readHeader(from: reader)
+        let headerFrameLimit = Int(storedChunkSize) + 28
         var output = Data()
         var chunkIndex: UInt64 = 0
         while true {
             try Task.checkCancellation()
-            guard let frame = try readNextFrame(from: reader) else {
+            let remaining = maxBytes - Int64(output.count)
+            guard remaining >= 0 else { throw CryptoError.corruptChunk }
+            let budgetFrameLimit = remaining >= Int64(Self.maximumFrameBytes - 28)
+                ? Self.maximumFrameBytes
+                : Int(remaining) + 28
+            guard let frame = try readNextFrame(
+                from: reader, maxFrameBytes: min(headerFrameLimit, budgetFrameLimit))
+            else {
                 throw CryptoError.truncatedStream
             }
             let atEOF = try reader.read(upToCount: 1) ?? Data()
@@ -303,7 +313,10 @@ nonisolated enum PrivateVaultCrypto {
         guard try file.seekToEnd() == UInt64(length) + overhead else { throw CryptoError.truncatedStream }
         try file.seek(toOffset: UInt64(headerByteCount) + UInt64(start) + UInt64(index) * 32)
         let count = min(stride, length - start)
-        guard let frame = try readNextFrame(from: file), frame.count == Int(count) + 28 else {
+        let expectedFrameBytes = Int(count) + 28
+        guard let frame = try readNextFrame(from: file, maxFrameBytes: expectedFrameBytes),
+            frame.count == expectedFrameBytes
+        else {
             throw CryptoError.corruptChunk
         }
         let box = try AES.GCM.SealedBox(combined: frame)
@@ -318,14 +331,15 @@ nonisolated enum PrivateVaultCrypto {
     ) throws -> FileIntegrity {
         let reader = try regularReader(at: sourceURL)
         defer { try? reader.close() }
-        let (baseNonce, _) = try readHeader(from: reader)
+        let (baseNonce, storedChunkSize) = try readHeader(from: reader)
+        let headerFrameLimit = Int(storedChunkSize) + 28
         var hasher = SHA256()
         var totalBytes: Int64 = 0
         var chunkIndex: UInt64 = 0
 
         while true {
             try Task.checkCancellation()
-            guard let frame = try readNextFrame(from: reader) else {
+            guard let frame = try readNextFrame(from: reader, maxFrameBytes: headerFrameLimit) else {
                 throw CryptoError.truncatedStream
             }
             let peek = try reader.read(upToCount: 1) ?? Data()
@@ -361,14 +375,20 @@ nonisolated enum PrivateVaultCrypto {
         return (Data(header.suffix(12)), storedChunkSize)
     }
 
-    private static func readNextFrame(from reader: FileHandle) throws -> Data? {
+    private static func readNextFrame(
+        from reader: FileHandle,
+        maxFrameBytes: Int = maximumFrameBytes
+    ) throws -> Data? {
+        let limit = min(maxFrameBytes, maximumFrameBytes)
+        guard limit >= 28 else { throw CryptoError.corruptChunk }
         guard let lenData = try reader.read(upToCount: 4), !lenData.isEmpty else { return nil }
         guard lenData.count == 4 else { throw CryptoError.truncatedStream }
-        let frameLen = Int(readUInt32BE(lenData, at: 0))
-        guard frameLen >= 28, frameLen <= 64 * 1024 * 1024 + 1024 else {
+        let frameLen = readUInt32BE(lenData, at: 0)
+        guard frameLen >= 28, UInt64(frameLen) <= UInt64(limit) else {
             throw CryptoError.corruptChunk
         }
-        guard let frame = try reader.read(upToCount: frameLen), frame.count == frameLen else {
+        let count = Int(frameLen)
+        guard let frame = try reader.read(upToCount: count), frame.count == count else {
             throw CryptoError.truncatedStream
         }
         return frame

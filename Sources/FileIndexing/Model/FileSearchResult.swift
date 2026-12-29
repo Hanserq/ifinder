@@ -67,7 +67,17 @@ public struct FileSearchResult: Identifiable, Equatable, Sendable {
         var copy = self
         copy.moment = target
         copy.additionalMoments = ([moment].compactMap { $0 } + additionalMoments)
-            .filter { $0.startMS != target.startMS }.sorted { $0.startMS < $1.startMS }
+            .filter { $0 != target }
+            .sorted { lhs, rhs in
+                if lhs.startMS != rhs.startMS { return lhs.startMS < rhs.startMS }
+                let lhsPage = lhs.pageNumber ?? -1
+                let rhsPage = rhs.pageNumber ?? -1
+                if lhsPage != rhsPage { return lhsPage < rhsPage }
+                let lhsLine = lhs.lineNumber ?? -1
+                let rhsLine = rhs.lineNumber ?? -1
+                if lhsLine != rhsLine { return lhsLine < rhsLine }
+                return lhs.excerpt < rhs.excerpt
+            }
         return copy
     }
     public let id: String

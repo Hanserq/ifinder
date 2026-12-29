@@ -4,7 +4,8 @@ import Foundation
 extension AppCore {
     func makeSharedStateMirror(send: @escaping (SharedChange) -> Void) -> SharedStateMirror {
         SharedStateMirror(
-            domain: sharedDomain, reloadDefaults: { [weak self] in self?.reloadDefaultsStores() }, send: send)
+            domain: { [unowned self] in self.sharedDomain($0) },
+            reloadDefaults: { [weak self] in self?.reloadDefaultsStores() }, send: send)
     }
 
     /// Exhaustive, so a new domain fails to build until both roles know how to re-read it.
@@ -51,6 +52,13 @@ extension AppCore {
     /// Stores before shortcuts: whether a binding may register reads the stores' switches.
     private func reloadDefaultsStores() {
         settings.reload()
+        if let settingsSession {
+            aliases.reload()
+            visibility.reload()
+            settingsSession.reloadDefaults()
+            hotKeys.reloadBindings()
+            return
+        }
         aiSettings.reload()
         quickActionSettings.reload()
         mcpSettings.reload()
@@ -70,7 +78,7 @@ extension AppCore {
     private func reloadChatPresets() {
         let previous = chatPresets.presets
         chatPresets.load()
-        guard chatPresets.presets != previous else { return }
+        guard settingsSession == nil, chatPresets.presets != previous else { return }
         for preset in previous where chatPresets.preset(id: preset.id) != preset {
             aiChats.followPreset(id: preset.id, to: chatPresets.preset(id: preset.id))
         }

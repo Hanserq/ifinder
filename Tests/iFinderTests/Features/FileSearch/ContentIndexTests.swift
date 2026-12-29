@@ -25,6 +25,19 @@ struct ContentIndexTests {
     }
 
 
+    @Test func vaultPurgeReportsUnavailableIndex() async throws {
+        let root = try Self.makeTempDir("purge-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try ContentIndexStore(databaseURL: root.appending(path: "index.sqlite"))
+        let coordinator = ContentIndexCoordinator(store: store)
+        await store.close()
+        for directory in [true, false] {
+            await #expect(throws: ContentIndexError.self) {
+                try await coordinator.purgePath(root.path, isDirectory: directory)
+            }
+        }
+    }
+
     @Test func damagedModelBytesAreRejectedBeforeLoading() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
@@ -595,9 +608,13 @@ struct ContentIndexTests {
         #expect(await coordinator.throttleReason(allowBattery: false) == .lowPowerMode)
         let throttled = await coordinator.indexPass(policy: policy, respectThrottle: true)
         #expect(throttled.indexedCount == 0)
+        _ = await coordinator.refreshFolders([scope.path], policy: policy, respectThrottle: true)
+        #expect(await coordinator.queuedFolderCount() == 1)
 
         box.state = .init(isLowPowerModeEnabled: false, thermalState: .serious, isOnACPower: true)
         #expect(await coordinator.throttleReason(allowBattery: true) == .thermal)
+        _ = await coordinator.refreshFolders([], policy: policy, respectThrottle: true, allowBattery: true)
+        #expect(await coordinator.queuedFolderCount() == 1)
 
         box.state = .init(isLowPowerModeEnabled: false, thermalState: .nominal, isOnACPower: false)
         #expect(await coordinator.throttleReason(allowBattery: false) == .onBattery)
@@ -702,5 +719,348 @@ struct ContentIndexTests {
         for (input, maxLen, expected) in samples {
             #expect(ContentChunk.makeExcerpt(from: input, maxLength: maxLen) == expected)
         }
+    }
+
+    @Test func v1MigrationRebuildsDesyncedFTSAndPreservesSkipStats() async throws {
+        let root = try Self.makeTempDir("content-v1-desync")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let docs = root.appending(path: "Docs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let note = docs.appending(path: "island.txt")
+        try Data("Archipelago ferry schedule\n".utf8).write(to: note)
+        let id = try #require(ContentFileIdentity.read(at: note))
+        let policy = FileSearchPolicy(
+            scopes: [docs.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+
+        let dbURL = root.appending(path: "ContentIndex/content.sqlite")
+        try FileManager.default.createDirectory(
+            at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        let db = try #require(rawDB)
+        // Partially migrated v1 DB: vectors already has page_number (missing line_number/excerpt),
+        // and chunks_fts exists but is missing row 1 (desynced external-content FTS5 table).
+        let v1SQL = """
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE files(
+              file_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              device INTEGER NOT NULL,
+              inode INTEGER NOT NULL,
+              canonical_path TEXT NOT NULL UNIQUE,
+              byte_size INTEGER NOT NULL,
+              mtime_sec INTEGER NOT NULL,
+              mtime_nsec INTEGER NOT NULL,
+              policy_fingerprint INTEGER NOT NULL,
+              extractor_version INTEGER NOT NULL,
+              state TEXT NOT NULL,
+              skip_reason TEXT,
+              failure_reason TEXT,
+              root_scope TEXT NOT NULL,
+              indexed_at REAL NOT NULL
+            );
+            CREATE TABLE chunks(
+              chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+              source_kind TEXT NOT NULL,
+              page_number INTEGER,
+              line_number INTEGER,
+              byte_offset INTEGER,
+              byte_length INTEGER,
+              start_ms INTEGER,
+              end_ms INTEGER,
+              sample_ms INTEGER,
+              text TEXT NOT NULL,
+              excerpt TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(
+              text, content='chunks', content_rowid='chunk_id',
+              tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TABLE vectors(
+              vector_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+              source_kind TEXT NOT NULL,
+              model_revision TEXT NOT NULL,
+              preprocessing_version INTEGER NOT NULL,
+              dimensions INTEGER NOT NULL,
+              start_ms INTEGER,
+              end_ms INTEGER,
+              sample_ms INTEGER,
+              page_number INTEGER,
+              vector BLOB NOT NULL
+            );
+            INSERT INTO files(
+              device, inode, canonical_path, byte_size, mtime_sec, mtime_nsec,
+              policy_fingerprint, extractor_version, state, skip_reason, failure_reason, root_scope, indexed_at
+            ) VALUES
+              (\(id.device), \(Int64(bitPattern: id.inode)), '\(note.path)', \(id.byteSize),
+               \(id.mtimeSeconds), \(id.mtimeNanos), \(Int64(bitPattern: policy.fingerprint)),
+               \(ContentExtractor.version), 'indexed', NULL, NULL, '\(docs.path)', 1.0),
+              (0, 1001, '\(docs.appending(path: "blob.bin").path)', 10, 0, 0,
+               \(Int64(bitPattern: policy.fingerprint)), \(ContentExtractor.version), 'skipped', 'binary', NULL, '\(docs.path)', 1.0),
+              (0, 1002, '\(docs.appending(path: "huge.pdf").path)', 99, 0, 0,
+               \(Int64(bitPattern: policy.fingerprint)), \(ContentExtractor.version), 'skipped', 'too_large', NULL, '\(docs.path)', 1.0),
+              (0, 1003, '\(docs.appending(path: "broken.pdf").path)', 5, 0, 0,
+               \(Int64(bitPattern: policy.fingerprint)), \(ContentExtractor.version), 'failed', NULL, 'parse error', '\(docs.path)', 1.0);
+            INSERT INTO chunks(file_id, source_kind, line_number, text, excerpt)
+            VALUES (1, 'text', 1, 'Archipelago ferry schedule', 'Archipelago ferry schedule');
+            PRAGMA user_version = 1;
+            """
+        #expect(sqlite3_exec(db, v1SQL, nil, nil, nil) == SQLITE_OK)
+        let vec: [Float] = [1, 0]
+        var insertStmt: OpaquePointer?
+        let insSQL = """
+            INSERT INTO vectors(
+              file_id, source_kind, model_revision, preprocessing_version, dimensions, page_number, vector
+            ) VALUES (1, 'image_semantic', 'v1-model', 1, 2, 1, ?1);
+            """
+        #expect(sqlite3_prepare_v2(db, insSQL, -1, &insertStmt, nil) == SQLITE_OK)
+        let blob = vec.withUnsafeBufferPointer { Data(buffer: $0) }
+        _ = blob.withUnsafeBytes { raw in
+            sqlite3_bind_blob(insertStmt, 1, raw.baseAddress, Int32(raw.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        #expect(sqlite3_step(insertStmt) == SQLITE_DONE)
+        sqlite3_finalize(insertStmt)
+        sqlite3_close(db)
+
+        let store = try ContentIndexStore(databaseURL: dbURL)
+        let stats = try await store.stats()
+        #expect(stats.indexedCount == 1)
+        #expect(stats.skippedCount == 2)
+        #expect(stats.failedCount == 1)
+        #expect(stats.chunkCount == 1)
+        #expect(stats.vectorCount == 1)
+        #expect(stats.skipReasons == [.binary: 1, .tooLarge: 1])
+        #expect(stats.folderBytes[docs.path] == id.byteSize)
+
+        let hits = try await store.search(query: "archipelago", policy: policy)
+        #expect(hits.map(\.filePath) == [note.path])
+        let vecHits = try await store.searchVectors(
+            queryVector: [1, 0], modelRevision: "v1-model", preprocessingVersion: 1,
+            policy: policy, minimumScore: 0.99)
+        #expect(vecHits.map(\.filePath) == [note.path])
+        await store.close()
+
+        var checkDB: OpaquePointer?
+        #expect(sqlite3_open_v2(dbURL.path, &checkDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+        let verDB = try #require(checkDB)
+        defer { sqlite3_close(verDB) }
+        var verStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(verDB, "PRAGMA user_version;", -1, &verStmt, nil) == SQLITE_OK)
+        #expect(sqlite3_step(verStmt) == SQLITE_ROW)
+        #expect(sqlite3_column_int(verStmt, 0) == ContentIndexStore.schemaVersion)
+        sqlite3_finalize(verStmt)
+        var colStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(verDB, "PRAGMA table_info(vectors);", -1, &colStmt, nil) == SQLITE_OK)
+        var columns = Set<String>()
+        while sqlite3_step(colStmt) == SQLITE_ROW {
+            if let ptr = sqlite3_column_text(colStmt, 1) { columns.insert(String(cString: ptr)) }
+        }
+        sqlite3_finalize(colStmt)
+        #expect(columns.isSuperset(of: ["page_number", "line_number", "excerpt"]))
+        try? FileManager.default.removeItem(at: dbURL)
+    }
+
+    @Test func pausedPolicyChangePreservesAllowedQueueAndDeduplicatesOnResume() async throws {
+        let root = try Self.makeTempDir("content-paused-policy")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scopeA = root.appending(path: "Docs", directoryHint: .isDirectory)
+        let scopeB = root.appending(path: "DocsExtra", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: scopeA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: scopeB, withIntermediateDirectories: true)
+
+        let alpha = scopeA.appending(path: "alpha.txt")
+        let beta = scopeB.appending(path: "beta.txt")
+        let gamma = scopeA.appending(path: "gamma.txt")
+        try Data("Initial alpha ledger\n".utf8).write(to: alpha)
+        try Data("Removed beta memo\n".utf8).write(to: beta)
+
+        let policyAB = FileSearchPolicy(
+            scopes: [scopeA.path, scopeB.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+        let policyA = FileSearchPolicy(
+            scopes: [scopeA.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+        let store = try ContentIndexStore(databaseURL: root.appending(path: "ContentIndex/content.sqlite"))
+        let coordinator = ContentIndexCoordinator(store: store)
+
+        let initial = await coordinator.indexPass(policy: policyAB, respectThrottle: false)
+        #expect(initial.indexedCount == 2)
+
+        await coordinator.setPaused(true)
+        try Data("Updated alpha compass\n".utf8).write(to: alpha, options: .atomic)
+        try Data("New gamma harbor\n".utf8).write(to: gamma)
+        _ = await coordinator.refreshFolders([scopeA.path, scopeA.path, scopeB.path], policy: policyAB)
+        #expect(await coordinator.queuedFolderCount() == 2)
+
+        // Dropping DocsExtra while paused purges DocsExtra rows and queued event, keeping Docs queued.
+        await coordinator.applyPolicy(policyA)
+        #expect(await coordinator.queuedFolderCount() == 1)
+        let midStats = await coordinator.stats()
+        #expect(midStats.indexedCount == 1)
+        #expect(midStats.folderBytes[scopeB.path] == nil)
+
+        await coordinator.setPaused(false)
+        let resumed = await coordinator.refreshFolders([], policy: policyA, respectThrottle: false)
+        #expect(await coordinator.queuedFolderCount() == 0)
+        #expect(resumed.indexedCount == 2)
+        #expect(resumed.chunkCount == 2)
+        #expect(await coordinator.search(query: "compass", policy: policyA).map(\.filePath) == [alpha.path])
+        #expect(await coordinator.search(query: "gamma harbor", policy: policyA).map(\.filePath) == [gamma.path])
+        #expect(await coordinator.search(query: "beta memo", policy: policyAB).isEmpty)
+        await store.deleteStore()
+    }
+
+    @Test func missingModelAndCrossVersionVectorsPreserveLexicalSearch() async throws {
+        let root = try Self.makeTempDir("content-missing-model")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope = root.appending(path: "Docs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: scope, withIntermediateDirectories: true)
+        let notes = scope.appending(path: "notes.txt")
+        let clip = scope.appending(path: "clip.txt")
+        try Data("Celestial observatory log\n".utf8).write(to: notes)
+        try Data("Coastal fog report\n".utf8).write(to: clip)
+
+        let policy = FileSearchPolicy(
+            scopes: [scope.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+        let store = try ContentIndexStore(databaseURL: root.appending(path: "ContentIndex/content.sqlite"))
+        let coordinator = ContentIndexCoordinator(store: store)
+
+        // Failing provider simulates missing model weights; lexical indexing & search stay intact.
+        let missingProvider = ContentEmbeddingProvider(modelRevision: "emb-rev1", preprocessingVersion: 2) { _, _ in
+            throw EmbeddingGemmaEngine.WeightError.missingFile(EmbeddingGemmaEngine.textFileName)
+        }
+        let indexed = await coordinator.indexPass(
+            policy: policy, respectThrottle: false, embeddingProvider: missingProvider)
+        #expect(indexed.indexedCount == 2)
+        #expect(indexed.chunkCount == 2)
+        #expect(indexed.vectorCount == 0)
+        #expect(await coordinator.search(query: "observatory", policy: policy).map(\.filePath) == [notes.path])
+
+        // Attach incompatible preprocessing versions under the same modelRevision.
+        let notesID = try #require(ContentFileIdentity.read(at: notes))
+        let clipID = try #require(ContentFileIdentity.read(at: clip))
+        try await store.replaceVectors(
+            path: notes.path, identity: notesID, rootScope: scope.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            embeddings: [ContentEmbeddingRecord(
+                sourceKind: .text, modelRevision: "emb-rev1", preprocessingVersion: 1, vector: [1, 0])])
+        try await store.replaceVectors(
+            path: clip.path, identity: clipID, rootScope: scope.path,
+            policyFingerprint: policy.fingerprint, extractorVersion: ContentExtractor.version,
+            embeddings: [ContentEmbeddingRecord(
+                sourceKind: .text, modelRevision: "emb-rev1", preprocessingVersion: 2, vector: [0, 1])])
+
+        #expect(try await store.indexedPathsWithVectors(modelRevision: "emb-rev1", preprocessingVersion: 2) == [clip.path])
+        #expect(try await !store.hasVectors(path: notes.path, modelRevision: "emb-rev1", preprocessingVersion: 2))
+        #expect(try await store.searchVectors(
+            queryVector: [1, 0], modelRevision: "emb-rev1", preprocessingVersion: 2,
+            policy: policy, minimumScore: 0.5).isEmpty)
+
+        // Invalidating older preprocessingVersion drops only incompatible vectors; FTS chunks survive.
+        try await store.invalidateVectors(exceptModelRevision: "emb-rev1", preprocessingVersion: 2)
+        let afterPreproc = try await store.stats()
+        #expect(afterPreproc.vectorCount == 1)
+        #expect(afterPreproc.chunkCount == 2)
+        #expect(try await !store.hasVectors(path: notes.path, modelRevision: "emb-rev1", preprocessingVersion: 1))
+        #expect(try await store.hasVectors(path: clip.path, modelRevision: "emb-rev1", preprocessingVersion: 2))
+        #expect(await coordinator.search(query: "observatory", policy: policy).map(\.filePath) == [notes.path])
+
+        // Invalidating older modelRevision removes remaining vector while keeping lexical search intact.
+        try await store.invalidateVectors(exceptModelRevision: "emb-rev2", preprocessingVersion: 2)
+        let afterRev = try await store.stats()
+        #expect(afterRev.vectorCount == 0)
+        #expect(afterRev.chunkCount == 2)
+        #expect(await coordinator.search(query: "coastal fog", policy: policy).map(\.filePath) == [clip.path])
+        await store.deleteStore()
+    }
+
+    @MainActor
+    @Test func purgePathRetriesReportsFailureReportsUnavailableAndCancelsOnClear() async throws {
+        let root = try Self.makeTempDir("content-purge-retry")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let docs = root.appending(path: "Docs", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let policy = FileSearchPolicy(
+            scopes: [docs.path], ignorePatterns: [], includesHiddenFiles: false, homeDirectory: root)
+
+        // Closed store forces all 3 purgePath attempts to fail and set status.lastError.
+        let dbURL = root.appending(path: "ContentIndex/content.sqlite")
+        let store = try ContentIndexStore(databaseURL: dbURL)
+        let service = ContentIndexService(
+            databaseURL: dbURL, store: store, purgeRetryDelay: .milliseconds(10))
+        await store.close()
+        service.purgePath(docs.appending(path: "secret.txt").path, isDirectory: false)
+        #expect(service.status.lastError == nil)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(service.status.lastError?.contains("Couldn’t remove vaulted content from search") == true)
+
+        // clearIndex() cancels in-flight retry tasks so stale failures do not surface afterward.
+        let cancelDBURL = root.appending(path: "ContentIndexCancel/content.sqlite")
+        let cancelStore = try ContentIndexStore(databaseURL: cancelDBURL)
+        let cancelService = ContentIndexService(
+            databaseURL: cancelDBURL, store: cancelStore, purgeRetryDelay: .milliseconds(50))
+        await cancelStore.close()
+        cancelService.purgePath(docs.appending(path: "secret2.txt").path, isDirectory: false)
+        cancelService.clearIndex()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(cancelService.status.lastError == nil)
+
+        // When coordinator is nil while enabled (invalid DB path), purgePath surfaces unavailable error.
+        let badDBDir = root.appending(path: "BadDB", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: badDBDir, withIntermediateDirectories: true)
+        let unavailableService = ContentIndexService(databaseURL: badDBDir)
+        unavailableService.apply(enabled: true, policy: policy, modelPath: "")
+        unavailableService.purgePath(docs.appending(path: "secret3.txt").path, isDirectory: false)
+        #expect(unavailableService.status.lastError?.contains("unavailable") == true)
+        await store.deleteStore()
+        await cancelStore.deleteStore()
+    }
+
+    @Test func skipsNoIndexDirectoriesAndMetadataNeverIndexFolders() async throws {
+        let root = try Self.makeTempDir("content-noindex")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let docs = root.appending(path: "Docs", directoryHint: .isDirectory)
+        let markedDir = docs.appending(path: "PrivateScratch", directoryHint: .isDirectory)
+        let markedNested = markedDir.appending(path: "Nested", directoryHint: .isDirectory)
+        let noIndexDir = docs.appending(path: "Archive.noindex", directoryHint: .isDirectory)
+        try fm.createDirectory(at: markedNested, withIntermediateDirectories: true)
+        try fm.createDirectory(at: noIndexDir, withIntermediateDirectories: true)
+
+        let keepFile = docs.appending(path: "keep.txt")
+        let markerFile = markedDir.appending(path: ".metadata_never_index")
+        let markedFile = markedDir.appending(path: "secret.txt")
+        let markedNestedFile = markedNested.appending(path: "nested.txt")
+        let noIndexFile = noIndexDir.appending(path: "ignored.txt")
+        try Data("alpha searchable".utf8).write(to: keepFile)
+        try Data().write(to: markerFile)
+        try Data("alpha markedsecret".utf8).write(to: markedFile)
+        try Data("alpha nestedsecret".utf8).write(to: markedNestedFile)
+        try Data("alpha noindexsecret".utf8).write(to: noIndexFile)
+
+        let policy = FileSearchPolicy(
+            scopes: [docs.path], ignorePatterns: [], includesHiddenFiles: true, homeDirectory: root)
+        let crawl = try #require(FileIndexCrawler.Crawl(policy: policy).run(workers: 2))
+        let crawledNames = Set(crawl.listings.flatMap { listing in
+            listing.entries.map { listing.name(of: $0) }
+        })
+        #expect(crawledNames.contains("keep.txt"))
+        #expect(!crawledNames.contains("Archive.noindex"))
+        #expect(!crawledNames.contains("ignored.txt"))
+        #expect(!crawledNames.contains("secret.txt"))
+        #expect(!crawledNames.contains("nested.txt"))
+
+        let dbURL = root.appending(path: "ContentIndex/content.sqlite")
+        let store = try ContentIndexStore(databaseURL: dbURL)
+        let coordinator = ContentIndexCoordinator(store: store)
+        await coordinator.indexPass(policy: policy, respectThrottle: false)
+        await coordinator.refreshFolders([markedDir.path, noIndexDir.path], policy: policy, respectThrottle: false)
+        let hits = await coordinator.search(query: "alpha", policy: policy)
+        #expect(hits.map(\.filePath) == [keepFile.path])
+        #expect(await store.isAllowed(path: keepFile.path, policy: policy))
+        #expect(await !store.isAllowed(path: markedFile.path, policy: policy))
+        #expect(await !store.isAllowed(path: markedNestedFile.path, policy: policy))
+        #expect(await !store.isAllowed(path: noIndexFile.path, policy: policy))
+        await store.deleteStore()
     }
 }

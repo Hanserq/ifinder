@@ -287,17 +287,51 @@ struct ClipboardPreview: View {
     @Environment(\.metrics) private var metrics
     let item: ClipboardItem?
     @Environment(ClipboardStore.self) private var store
+    @State private var loadedItemID: ClipboardItem.ID?
+    @State private var loadedText: String?
+
+    private struct LoadKey: Equatable {
+        let id: ClipboardItem.ID?
+        let isPreviewTruncated: Bool
+        let textRevision: Int
+    }
+
+    private var loadKey: LoadKey {
+        LoadKey(
+            id: item?.id, isPreviewTruncated: item?.isPreviewTruncated ?? false,
+            textRevision: store.textRevision)
+    }
+
+    private func resolvedText(for item: ClipboardItem) -> String? {
+        guard item.kind == .text else { return nil }
+        guard item.isPreviewTruncated else { return item.text }
+        return loadedItemID == item.id ? loadedText : nil
+    }
 
     var body: some View {
-        if let item {
-            VStack(alignment: .leading, spacing: 0) {
-                content(for: item)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                ClipboardInfoSection(item: item, imageURL: store.imageURL(for: item))
+        Group {
+            if let item {
+                VStack(alignment: .leading, spacing: 0) {
+                    content(for: item)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    ClipboardInfoSection(
+                        item: item, imageURL: store.imageURL(for: item),
+                        resolvedText: resolvedText(for: item))
+                }
+                .padding(.horizontal, 12)
+            } else {
+                Color.clear
             }
-            .padding(.horizontal, 12)
-        } else {
-            Color.clear
+        }
+        .task(id: loadKey) {
+            guard let item, item.kind == .text, item.isPreviewTruncated else {
+                loadedItemID = item?.id
+                loadedText = item?.text
+                return
+            }
+            let full = store.fullText(for: item.id)
+            loadedItemID = item.id
+            loadedText = full
         }
     }
 
@@ -305,11 +339,12 @@ struct ClipboardPreview: View {
     private func content(for item: ClipboardItem) -> some View {
         switch item.kind {
         case .text:
+            let displayed = resolvedText(for: item) ?? item.text ?? ""
             if let color = item.colorValue {
-                ColorPreview(color: color, text: item.text ?? "")
+                ColorPreview(color: color, text: displayed)
             } else {
                 ScrollView {
-                    Text(item.text ?? "")
+                    Text(displayed)
                         .font(.system(.subheadline, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -345,8 +380,14 @@ private struct ClipboardInfoSection: View {
     @Environment(\.metrics) private var metrics
     let item: ClipboardItem
     let imageURL: URL?
+    let resolvedText: String?
 
     @State private var details = Details()
+
+    private struct DetailsKey: Equatable {
+        let id: ClipboardItem.ID
+        let text: String?
+    }
 
     private struct Details: Equatable, Sendable {
         var characters: Int?
@@ -397,7 +438,7 @@ private struct ClipboardInfoSection: View {
             }
         }
         .padding(.top, metrics.spacing.xl)
-        .task(id: item.id) { await loadDetails() }
+        .task(id: DetailsKey(id: item.id, text: resolvedText)) { await loadDetails() }
     }
 
     private var rows: [InfoRow] {
@@ -470,10 +511,10 @@ private struct ClipboardInfoSection: View {
 
     private func loadDetails() async {
         // Only a text entry: a file's `text` is its path, and counting its words says nothing.
-        let text = item.kind == .text ? item.text : nil
+        let text = item.kind == .text ? resolvedText : nil
         let url = imageURL
         let filePath = item.filePath
-        details = await Task.detached(priority: .userInitiated) {
+        let loaded = await Task.detached(priority: .userInitiated) {
             var details = Details()
             if let text {
                 details.characters = text.count
@@ -491,6 +532,8 @@ private struct ClipboardInfoSection: View {
             }
             return details
         }.value
+        guard !Task.isCancelled else { return }
+        details = loaded
     }
 
     /// Single pass: `split(whereSeparator:)` allocates per word, which a multi-MB copy feels.

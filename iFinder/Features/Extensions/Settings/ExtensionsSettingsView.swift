@@ -22,10 +22,10 @@ import SwiftUI
                     }
                 } header: {
                     HStack(spacing: Theme.Spacing.sm) {
-                        Text(verbatim: "Extension Host")
+                        Text("Extension Host")
                             .settingsSectionHeader()
                         SettingsStatusBadge(
-                            title: "Debug Host",
+                            title: String(localized: "Debug Host"),
                             systemImage: "hammer.fill",
                             tint: ExtensionBadgePalette.warning(
                                 isDark: scheme == .dark, highContrast: contrast == .increased))
@@ -42,12 +42,11 @@ import SwiftUI
                             VStack(spacing: Theme.Spacing.md) {
                                 SettingsSymbolTile(symbol: "command", tint: .graphite, scale: .feature)
                                 VStack(spacing: Theme.Spacing.xs) {
-                                    Text(verbatim: "No extension commands yet")
+                                    Text("No extension commands yet")
                                         .font(.headline)
                                         .foregroundStyle(.primary)
                                     Text(
-                                        verbatim:
-                                            "Commands from installed .tcext bundles appear here for aliases and shortcuts."
+                                        "Commands from installed .tcext bundles appear here for aliases and shortcuts."
                                     )
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
@@ -83,17 +82,17 @@ import SwiftUI
                     SettingsSymbolTile(symbol: "puzzlepiece.extension.fill", tint: .indigo, scale: .feature)
                     VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                         HStack(spacing: Theme.Spacing.sm) {
-                            Text(verbatim: "Native .tcext Extensions")
+                            Text("Native .tcext Extensions")
                                 .font(.body.weight(.medium))
-                            SettingsStatusBadge(title: "Native Host", tint: .secondary)
-                            SettingsStatusBadge(title: "No JS Runtime", tint: .secondary)
+                            SettingsStatusBadge(title: String(localized: "Native Host"), tint: .secondary)
+                            SettingsStatusBadge(title: String(localized: "No JS Runtime"), tint: .secondary)
                         }
                         Text(
-                            verbatim: """
-                                iFinder runs local native .tcext bundles only. Raycast Store JS/React \
-                                extensions are not supported without a @raycast/api runtime; use Quicklinks \
-                                for web searches like Google Search.
-                                """
+                            """
+                            iFinder runs local native .tcext bundles only. Raycast Store JS/React \
+                            extensions are not supported without a @raycast/api runtime; use Quicklinks \
+                            for web searches like Google Search.
+                            """
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -102,7 +101,7 @@ import SwiftUI
                 }
                 .padding(.vertical, Theme.Spacing.xxs)
             } header: {
-                Text(verbatim: "Extension Runtime")
+                Text("Extension Runtime")
                     .settingsSectionHeader()
             }
         }
@@ -131,12 +130,12 @@ import SwiftUI
                     HStack(alignment: .top, spacing: Theme.Spacing.lg) {
                         SettingsSymbolTile(symbol: "hammer.fill", tint: .orange)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                            Text(verbatim: "Allow local unverified bundles")
+                            Text("Allow local unverified bundles")
                             Text(
-                                verbatim: """
-                                    No Apple Developer ID needed. Only lets local native .tcext bundles \
-                                    run without signature verification — does not run downloaded Raycast JS extensions.
-                                    """
+                                """
+                                No Apple Developer ID needed. Only lets local native .tcext bundles \
+                                run without signature verification — does not run downloaded Raycast JS extensions.
+                                """
                             )
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -149,12 +148,12 @@ import SwiftUI
                         Button {
                             installLocalBundle()
                         } label: {
-                            Text(verbatim: "Install .tcext…")
+                            Text("Install .tcext…")
                         }
                         Button {
                             showFolder()
                         } label: {
-                            Text(verbatim: "Show Folder")
+                            Text("Show Folder")
                         }
                     }
                 } label: {
@@ -184,10 +183,12 @@ import SwiftUI
                 }
             } header: {
                 HStack(spacing: Theme.Spacing.sm) {
-                    Text(verbatim: "Developer Mode")
+                    Text("Developer Mode")
                         .settingsSectionHeader()
                     SettingsStatusBadge(
-                        title: settings.extensionDeveloperMode ? "Unverified Local" : "Signature Check On",
+                        title: settings.extensionDeveloperMode
+                            ? String(localized: "Unverified Local")
+                            : String(localized: "Signature Check On"),
                         systemImage: settings.extensionDeveloperMode ? "exclamationmark.shield.fill" : "lock.shield",
                         tint: settings.extensionDeveloperMode
                             ? ExtensionBadgePalette.warning(
@@ -196,10 +197,10 @@ import SwiftUI
                 }
             } footer: {
                 Text(
-                    verbatim: """
-                        Only install .tcext bundles you trust. Turning Developer Mode on lets iFinder \
-                        skip Developer ID signature verification for bundles inside this folder.
-                        """
+                    """
+                    Only install .tcext bundles you trust. Turning Developer Mode on lets iFinder \
+                    skip Developer ID signature verification for bundles inside this folder.
+                    """
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -210,7 +211,7 @@ import SwiftUI
                 Section {
                     ExtensionDeveloperLogsView()
                 } header: {
-                    Text(verbatim: "Live Logs")
+                    Text("Live Logs")
                         .settingsSectionHeader()
                 }
             }
@@ -228,8 +229,8 @@ import SwiftUI
             panel.canChooseFiles = true
             panel.allowsMultipleSelection = false
             panel.treatsFilePackagesAsDirectories = false
-            panel.prompt = "Install"
-            panel.message = "Choose a local .tcext extension bundle to install."
+            panel.prompt = String(localized: "Install")
+            panel.message = String(localized: "Choose a local .tcext extension bundle to install.")
             NSApp.activate()
             guard panel.runModal() == .OK, let source = panel.url else { return }
 
@@ -238,10 +239,14 @@ import SwiftUI
                 let pkgJSON = source.appending(path: "package.json")
                 installFailed = true
                 if fm.fileExists(atPath: pkgJSON.path) {
-                    installMessage =
-                        "That folder contains package.json (looks like a Raycast/JS extension). iFinder currently hosts native .tcext bundles only."
+                    installMessage = String(
+                        localized:
+                            """
+                            That folder contains package.json (looks like a Raycast/JS extension). \
+                            iFinder currently hosts native .tcext bundles only.
+                            """)
                 } else {
-                    installMessage = "Choose a packed .tcext extension bundle."
+                    installMessage = String(localized: "Choose a packed .tcext extension bundle.")
                 }
                 return
             }
@@ -261,15 +266,24 @@ import SwiftUI
                 coordinator.refresh()
                 installFailed = false
                 if settings.extensionDeveloperMode {
-                    installMessage = "Installed \(bundle.manifest.name) (\(bundle.manifest.version))."
+                    installMessage = String(
+                        localized: "Installed \(bundle.manifest.name) (\(bundle.manifest.version)).")
                 } else {
-                    installMessage =
-                        "Installed \(bundle.manifest.name). Turn on \"Allow local unverified bundles\" above to run it."
+                    installMessage = String(
+                        localized:
+                            """
+                            Installed \(bundle.manifest.name). Turn on "Allow local unverified bundles" \
+                            above to run it.
+                            """)
                 }
             } catch {
                 installFailed = true
-                installMessage =
-                    "Couldn't read extension manifest from \(source.lastPathComponent). Confirm it is a valid .tcext bundle."
+                installMessage = String(
+                    localized:
+                        """
+                        Couldn't read extension manifest from \(source.lastPathComponent). \
+                        Confirm it is a valid .tcext bundle.
+                        """)
             }
         }
     }
@@ -292,12 +306,12 @@ import SwiftUI
                         Text(verbatim: bundle.manifest.name).tag(bundle.id)
                     }
                 } label: {
-                    Text(verbatim: "Extension")
+                    Text("Extension")
                 }
                 ExtensionDeveloperLogOutput(extensionID: selected.id)
                     .id(selected.id)
             } else {
-                Text(verbatim: "Add a local extension to view its logs.")
+                Text("Add a local extension to view its logs.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -330,7 +344,7 @@ import SwiftUI
                         SettingsStatusBadge(title: "stdout", tint: .secondary, monospaced: true)
                     }
                     if log.output.isEmpty {
-                        Text(verbatim: "Waiting for output…")
+                        Text("Waiting for output…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -348,7 +362,7 @@ import SwiftUI
                         .overlay(shape.strokeBorder(style.hairlineColor, lineWidth: style.hairlineWidth))
                     }
                 } else {
-                    Text(verbatim: "Run a command from this extension to see its logs.")
+                    Text("Run a command from this extension to see its logs.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, Theme.Spacing.xs)
@@ -394,19 +408,19 @@ import SwiftUI
                         scale: .feature)
                     VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                         HStack(spacing: Theme.Spacing.sm) {
-                            Text(verbatim: "Native Extension Host")
+                            Text("Native Extension Host")
                                 .font(.body.weight(.medium))
                             SettingsStatusBadge(
-                                title: "Built-in Only",
+                                title: String(localized: "Built-in Only"),
                                 systemImage: "lock.shield",
                                 tint: .secondary)
                         }
                         Text(
-                            verbatim: """
-                                Built-in web providers and local utilities run natively in this build. \
-                                Third-party .tcext bundle hosting is disabled in Release builds until signed \
-                                distribution is enabled.
-                                """
+                            """
+                            Built-in web providers and local utilities run natively in this build. \
+                            Third-party .tcext bundle hosting is disabled in Release builds until signed \
+                            distribution is enabled.
+                            """
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -415,12 +429,182 @@ import SwiftUI
                 }
                 .padding(.vertical, Theme.Spacing.xxs)
             } header: {
-                Text(verbatim: "Extension Host")
+                Text("Extension Host")
                     .settingsSectionHeader()
             }
         }
     }
 #endif
+
+/// Only known local examples can cross the Settings link. They populate the launcher field
+/// without dispatching a result, touching a live clipboard, or starting a provider lookup.
+enum NativeToolExample: String, CaseIterable, Codable, Sendable {
+    case reminder = "remind Take a walk"
+    case event = "event Team sync"
+    case scratch
+    case shelf
+    case focus = "pomo history"
+    case timer = "t20m"
+    case pomodoro = "p20m5"
+    case drives
+    case ocr
+    case bluetooth = "bt"
+    case shield
+    case keyboard = "kb brightness"
+    case awake = "keep awake"
+    case img
+    case pdf
+    case translate = "tr es hello"
+    case clean = "clean https://example.org/?utm_source=test"
+    case letterCase = "case iFinder"
+    case qr = "qr Hello"
+    case color
+    case port
+    case json = #"json {"item":1}"#
+    case base64 = "b64 hello"
+    case epoch = "epoch 1700000000"
+    case http = "http 404"
+    case regex = "regex abc | cabc"
+    case diff = "diff one | two"
+    case jwt = "jwt eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJkZW1vIiwiZXhwIjoyMDAwMDAwMDAwfQ."
+    case hash = "hash iFinder"
+
+    enum Category: CaseIterable {
+        case productivity, macOS, creative, developer
+
+        var title: LocalizedStringResource {
+            switch self {
+            case .productivity: "Productivity"
+            case .macOS: "macOS"
+            case .creative: "Creative"
+            case .developer: "Developer"
+            }
+        }
+    }
+
+    var category: Category {
+        switch self {
+        case .reminder, .event, .scratch, .shelf, .focus, .timer, .pomodoro: .productivity
+        case .drives, .ocr, .bluetooth, .shield, .keyboard, .awake: .macOS
+        case .img, .pdf, .translate, .clean, .letterCase, .qr, .color: .creative
+        case .port, .json, .base64, .epoch, .http, .regex, .diff, .jwt, .hash: .developer
+        }
+    }
+
+    var title: LocalizedStringResource {
+        switch self {
+        case .reminder: "Reminders"
+        case .event: "Quick Event"
+        case .scratch: "Scratchpad"
+        case .shelf: "File Shelf"
+        case .focus: "Focus History"
+        case .timer: "Countdown Timer"
+        case .pomodoro: "Pomodoro Session"
+        case .drives: "External Drives"
+        case .ocr: "Screen OCR"
+        case .bluetooth: "Bluetooth Audio"
+        case .shield: "Privacy & Focus Shield"
+        case .keyboard: "Keyboard Brightness"
+        case .awake: "Keep Awake"
+        case .img: "Image Actions"
+        case .pdf: "PDF Actions"
+        case .translate: "Offline Translate"
+        case .clean: "Clean URL"
+        case .letterCase: "Convert Case"
+        case .qr: "QR Code"
+        case .color: "Color Picker"
+        case .port: "Port Manager"
+        case .json: "Format JSON"
+        case .base64: "Base64"
+        case .epoch: "Epoch Time"
+        case .http: "HTTP Status"
+        case .regex: "Regex Test"
+        case .diff: "Text Diff"
+        case .jwt: "Decode JWT"
+        case .hash: "SHA-256 & SHA-512"
+        }
+    }
+}
+
+private struct NativeToolExamplesSection: View {
+    @Environment(MainAppLink.self) private var mainApp
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("iFinder.motionDetail") private var motionDetail = "balanced"
+    @State private var category: NativeToolExample.Category = .productivity
+
+    var body: some View {
+        Section {
+            Picker("Examples", selection: $category) {
+                ForEach(NativeToolExample.Category.allCases, id: \.self) { group in
+                    Text(group.title).tag(group)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            ForEach(NativeToolExample.allCases.filter { $0.category == category }, id: \.self) { example in
+                LabeledContent {
+                    Button("Try") { mainApp.send(.previewTool(example)) }
+                        .accessibilityLabel(Text("Try \(String(localized: example.title))"))
+                        .controlSize(.small)
+                } label: {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        Text(example.title)
+                            .font(.callout)
+                        Text(verbatim: example.rawValue)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        } header: {
+            SettingsSectionHeader(.extensionsExamples)
+                .settingsSectionHeader()
+        } footer: {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                Text("Try opens the launcher with an example. Press Return to run it.")
+                Text("Calendar and Reminders require access. Screen OCR needs Screen Recording permission.")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+
+        Section {
+            LabeledContent {
+                Picker("Motion Feedback", selection: $motionDetail) {
+                    Text("Minimal").tag("minimal")
+                    Text("Balanced").tag("balanced")
+                    Text("Playful").tag("playful")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 240)
+            } label: {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        Text("Motion Feedback")
+                        if reduceMotion {
+                            SettingsStatusBadge(
+                                title: String(localized: "Reduce Motion On"),
+                                systemImage: "figure.walk.motion",
+                                tint: .secondary)
+                        }
+                    }
+                    Text("Sets animation detail for launcher feedback and Pomodoro cues. macOS Reduce Motion is always honored.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            Text("Personality & Motion")
+                .settingsSectionHeader()
+        }
+    }
+}
 
 private struct BuiltInToolsSection: View {
     @AppStorage("builtins.web.google") private var google = false
@@ -446,30 +630,50 @@ private struct BuiltInToolsSection: View {
     }
 
     var body: some View {
+        NativeToolExamplesSection()
+        Section {
+            ForEach(CommandCatalog.entries(ownedBy: .extensions)) { entry in
+                LauncherItemRow(entry: entry, anchor: .extensionsBuiltIn)
+            }
+        } header: {
+            HStack(spacing: Theme.Spacing.sm) {
+                SettingsSectionHeader(.extensionsBuiltIn)
+                    .settingsSectionHeader()
+                SettingsStatusBadge(
+                    title: String(localized: "Local"),
+                    systemImage: "lock.fill",
+                    tint: .secondary)
+            }
+        } footer: {
+            Text("Assign aliases, record hotkeys (including Hyper Key), or uncheck to hide from search.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+
         Section {
             toolToggle(
                 isOn: $google,
                 symbol: "magnifyingglass",
                 tint: .blue,
-                title: "Google suggestions",
+                title: SettingsRowTitle(.extensionsWebProviders, "Google suggestions"),
                 prefix: "g",
-                liveBadge: google ? "Live" : nil,
+                liveBadge: google ? String(localized: "Live") : nil,
                 subtitle: "Live autocomplete terms before Return. Browser search works when off.")
             toolToggle(
                 isOn: $wikipedia,
                 symbol: "book.pages.fill",
                 tint: .gray,
-                title: "Wikipedia suggestions",
+                title: SettingsRowTitle(.extensionsWebProviders, "Wikipedia suggestions"),
                 prefix: "wiki",
-                liveBadge: wikipedia ? "Live" : nil,
+                liveBadge: wikipedia ? String(localized: "Live") : nil,
                 subtitle: "Live article title suggestions from Wikipedia.")
             toolToggle(
                 isOn: $youtube,
                 symbol: "play.rectangle.fill",
                 tint: .red,
-                title: "YouTube search",
+                title: SettingsRowTitle(.extensionsWebProviders, "YouTube search"),
                 prefix: "yt",
-                liveBadge: youtube ? "Live" : nil,
+                liveBadge: youtube ? String(localized: "Live") : nil,
                 subtitle: "Live suggestions while typing. Return opens YouTube in your browser.")
             if youtube {
                 VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
@@ -477,13 +681,13 @@ private struct BuiltInToolsSection: View {
                     Toggle(isOn: $videos) {
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                             HStack(spacing: Theme.Spacing.sm) {
-                                Text(verbatim: "Show videos using my YouTube Data API quota")
+                                Text("Show videos using my YouTube Data API quota")
                                 SettingsStatusBadge(
-                                    title: "Keychain",
+                                    title: String(localized: "Keychain"),
                                     systemImage: "key.fill",
                                     tint: .secondary)
                             }
-                            Text(verbatim: "Requires your own API key stored in Keychain.")
+                            Text("Requires your own API key stored in Keychain.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -491,7 +695,7 @@ private struct BuiltInToolsSection: View {
                     if videos {
                         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                             HStack(spacing: Theme.Spacing.sm) {
-                                SecureField(text: $apiKey) { Text(verbatim: "YouTube Data API key") }
+                                SecureField(text: $apiKey) { Text("YouTube Data API key") }
                                     .textFieldStyle(.roundedBorder)
                                 Button("Save to Keychain") { store(remove: false) }
                                     .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -517,20 +721,20 @@ private struct BuiltInToolsSection: View {
             }
         } header: {
             HStack(spacing: Theme.Spacing.sm) {
-                Text(verbatim: "Built-in Web Providers")
+                SettingsSectionHeader(.extensionsWebProviders)
                     .settingsSectionHeader()
                 SettingsStatusBadge(
-                    title: "Opt-in Network",
+                    title: String(localized: "Opt-in Network"),
                     systemImage: "network",
                     tint: networkTint)
             }
         } footer: {
             Text(
-                verbatim: """
-                    Opt-in only. Ordinary local searches, filenames, clipboard, and vault shortcuts \
-                    are never sent to external providers. Direct shortcuts (gh, r, amz) open your \
-                    browser only on Return.
-                    """
+                """
+                Opt-in only. Ordinary local searches, filenames, clipboard, and vault shortcuts \
+                are never sent to external providers. Direct shortcuts (gh, r, amz) open your \
+                browser only on Return.
+                """
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -542,9 +746,9 @@ private struct BuiltInToolsSection: View {
                 isOn: $publicIP,
                 symbol: "globe",
                 tint: .cyan,
-                title: "Public IP lookup (ipify)",
+                title: SettingsRowTitle(.extensionsSystemUtilities, "Public IP lookup (ipify)"),
                 prefix: "ip",
-                liveBadge: publicIP ? "Opt-in" : nil,
+                liveBadge: publicIP ? String(localized: "Opt-in") : nil,
                 liveSymbol: "network",
                 liveTint: networkTint,
                 subtitle: "Local IPv4 and Wi-Fi info always stay on this Mac.")
@@ -552,30 +756,49 @@ private struct BuiltInToolsSection: View {
                 isOn: $brew,
                 symbol: "shippingbox.fill",
                 tint: .orange,
-                title: "Search Homebrew while typing",
+                title: SettingsRowTitle(.extensionsSystemUtilities, "Search Homebrew while typing"),
                 prefix: "brew",
-                liveBadge: brew ? "Local CLI" : nil,
+                liveBadge: brew ? String(localized: "Local CLI") : nil,
                 liveSymbol: nil,
                 liveTint: .secondary,
                 subtitle: "Runs local brew search after you type a package name.")
             localUtilitiesRow(
                 symbol: "wrench.and.screwdriver.fill",
                 tint: .graphite,
-                title: "Local system tools",
-                prefixes: ["qr", "keep awake", "kill", "color", "kb brightness"],
-                subtitle: "Runs locally with zero background activity. Keyboard brightness opens macOS Keyboard Settings.")
+                title: SettingsRowTitle(.extensionsSystemUtilities, "Local system & productivity tools"),
+                prefixes: ["qr", "keep awake", "kill", "color", "ocr", "bt", "shield", "wifi"],
+                subtitle: """
+                    Runs locally with zero background activity. Timers (pomo, t, sw), keyboard \
+                    brightness (kb brightness), Homebrew (brew), and draft WhatsApp links (wa) \
+                    also work offline.
+                    """)
+            localUtilitiesRow(
+                symbol: "macwindow.on.rectangle",
+                tint: .blue,
+                title: SettingsRowTitle(.extensionsSystemUtilities, "Native utility windows & media"),
+                prefixes: ["remind", "event", "scratch", "shelf", "drives", "img", "pdf", "tr"],
+                subtitle: """
+                    On-demand native windows for Reminders, Quick Event, Scratchpad, File Shelf, \
+                    and External Drives, plus local image, PDF, and offline translation actions.
+                    """)
             localUtilitiesRow(
                 symbol: "chevron.left.forwardslash.chevron.right",
                 tint: .indigo,
-                title: "Developer tools",
-                prefixes: ["json", "b64", "urlenc", "urldec", "uuid"],
-                subtitle: "Offline formatting, encoding, and UUID v4 generation (256 KiB cap). Aliases jfmt, b64enc, b64dec also work.")
+                title: SettingsRowTitle(.extensionsSystemUtilities, "Developer & text tools"),
+                prefixes: ["json", "b64", "jwt", "hash", "port", "clean", "case", "epoch"],
+                subtitle: """
+                    Offline formatting, encoding, JWT decoding, SHA-256/SHA-512 hashing, port \
+                    inspection, URL cleaning, case conversion, epoch time, HTTP status (http), \
+                    URL encoding (urlenc/urldec), UUID v4 (uuid), regex testing (regex a | b), \
+                    and text diff (diff a | b) with a 256 KiB cap. Aliases jfmt, b64enc, b64dec \
+                    also work.
+                    """)
         } header: {
             HStack(spacing: Theme.Spacing.sm) {
-                Text(verbatim: "Built-in System Utilities")
+                SettingsSectionHeader(.extensionsSystemUtilities)
                     .settingsSectionHeader()
                 SettingsStatusBadge(
-                    title: "Zero Idle",
+                    title: String(localized: "Zero Idle"),
                     systemImage: "bolt.slash.fill",
                     tint: .secondary)
             }
@@ -586,19 +809,19 @@ private struct BuiltInToolsSection: View {
         isOn: Binding<Bool>,
         symbol: String,
         tint: IconTint,
-        title: String,
+        title: SettingsRowTitle,
         prefix: String,
         liveBadge: String? = nil,
         liveSymbol: String? = "network",
         liveTint: Color? = nil,
-        subtitle: String
+        subtitle: LocalizedStringResource
     ) -> some View {
         Toggle(isOn: isOn) {
             HStack(spacing: Theme.Spacing.lg) {
                 SettingsSymbolTile(symbol: symbol, tint: tint)
                 VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                     HStack(spacing: Theme.Spacing.sm) {
-                        Text(verbatim: title)
+                        title
                         SettingsStatusBadge(title: prefix, tint: .secondary, monospaced: true)
                         if let liveBadge {
                             SettingsStatusBadge(
@@ -607,7 +830,7 @@ private struct BuiltInToolsSection: View {
                                 tint: liveTint ?? networkTint)
                         }
                     }
-                    Text(verbatim: subtitle)
+                    Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -619,23 +842,26 @@ private struct BuiltInToolsSection: View {
     private func localUtilitiesRow(
         symbol: String,
         tint: IconTint,
-        title: String,
+        title: SettingsRowTitle,
         prefixes: [String],
-        subtitle: String
+        subtitle: LocalizedStringResource
     ) -> some View {
         HStack(alignment: .top, spacing: Theme.Spacing.lg) {
             SettingsSymbolTile(symbol: symbol, tint: tint)
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack(spacing: Theme.Spacing.sm) {
-                    Text(verbatim: title)
-                    SettingsStatusBadge(title: "Local Only", systemImage: "lock.fill", tint: .secondary)
+                    title
+                    SettingsStatusBadge(
+                        title: String(localized: "Local Only"),
+                        systemImage: "lock.fill",
+                        tint: .secondary)
                 }
                 HStack(spacing: Theme.Spacing.xs) {
                     ForEach(prefixes, id: \.self) { prefix in
                         SettingsStatusBadge(title: prefix, tint: .secondary, monospaced: true)
                     }
                 }
-                Text(verbatim: subtitle)
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -652,15 +878,17 @@ private struct BuiltInToolsSection: View {
                 try store.removeSecret(for: WebSuggestService.videoAccount)
                 videos = false
                 feedbackIsError = false
-                feedback = "Key removed."
+                feedback = String(localized: "Key removed.")
             } else {
                 try store.setSecret(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), for: WebSuggestService.videoAccount)
                 feedbackIsError = false
-                feedback = "Key saved. If video search is unavailable, press Return to search in your browser."
+                feedback = String(
+                    localized: "Key saved. If video search is unavailable, press Return to search in your browser."
+                )
             }
         } catch {
             feedbackIsError = true
-            feedback = "Couldn’t update Keychain."
+            feedback = String(localized: "Couldn’t update Keychain.")
         }
     }
 }

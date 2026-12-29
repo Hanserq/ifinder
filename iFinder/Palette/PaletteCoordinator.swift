@@ -118,9 +118,9 @@ final class PaletteCoordinator {
         if palette.mode == .fileSearch { fileSearch.search(palette.query) }
         if palette.mode == .menuSearch { menuSearch.filter(palette.query) }
         if palette.mode == .switchWindows { windowSwitch.filter(palette.query) }
-        // Re-scan on open so an app uninstalled since the last scan drops out of the launcher.
+        // Refresh invalidated scopes only when the launcher needs them.
         if palette.mode == .launcher {
-            Task { await appIndex.refresh() }
+            Task { await appIndex.refreshIfNeeded() }
             onLauncherShown?()
         }
     }
@@ -169,6 +169,10 @@ final class PaletteCoordinator {
 
     func syncPaletteSize() {
         windowController.syncPaletteSize()
+    }
+
+    func focusAfterVaultUnlock() {
+        windowController.focusAfterVaultUnlock()
     }
 
     // MARK: - Dragging

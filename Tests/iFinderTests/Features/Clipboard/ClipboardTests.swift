@@ -171,13 +171,156 @@ extension ClipboardSuite {
             history.add("short")
             let longest = String(repeating: "a", count: ClipboardStore.maxTextLength)
             let short = try history.row("short")
-            #expect(try history.store.updateText(longest, of: short) != nil)
-            let saved = try history.row(longest)
+            let saved = try #require(try history.store.updateText(longest, of: short))
+            #expect(saved.isPreviewTruncated)
+            #expect(history.store.resolvedText(for: saved) == longest)
 
             #expect(throws: ClipboardStore.UpdateError.tooLong) {
                 try history.store.updateText(longest + "a", of: saved)
             }
-            #expect(texts(in: history.store) == [longest])
+            #expect(history.store.items.compactMap { history.store.resolvedText(for: $0) } == [longest])
+        }
+
+        @Test func longLinksAndEmbeddedNulSurviveReloadAndEdits() throws {
+            let history = try History()
+            let link1025 = "https://example.org/" + String(repeating: "a", count: 1005)
+            let link2048 = "https://example.org/" + String(repeating: "b", count: 2028)
+            let overLimit2049 = "https://example.org/" + String(repeating: "c", count: 2029)
+            try #require(link1025.utf8.count == 1025)
+            try #require(link2048.utf8.count == 2048)
+            try #require(overLimit2049.utf8.count == 2049)
+
+            history.add(overLimit2049, link1025, link2048, "beforeafter", "before\u{0}after")
+            #expect(history.store.search("", filter: .link).compactMap { history.store.resolvedText(for: $0) }
+                == [link2048, link1025])
+
+            let reopened = history.reopen()
+            reopened.load()
+            let links = reopened.search("", filter: .link)
+            #expect(links.count == 2)
+            #expect(links.allSatisfy { $0.isPreviewTruncated })
+            #expect(links.compactMap { reopened.resolvedText(for: $0) } == [link2048, link1025])
+            #expect(reopened.search("bbbb", filter: .link).count == 1)
+            #expect(reopened.search("cccc", filter: .text).count == 1)
+            #expect(reopened.search("cccc", filter: .link).isEmpty)
+            reopened.togglePinned(links[0])
+            #expect(reopened.search("", filter: .link).first?.id == links[0].id)
+
+            let nul = try #require(reopened.items.first)
+            #expect(nul.text == "before\u{0}after")
+            #expect(reopened.search("before\u{0}after", filter: .all).map(\.id) == [nul.id])
+            let edit = "new\u{0}value" + String(repeating: "💡", count: 2000)
+            _ = try reopened.updateText(edit, of: nul)
+            reopened.load()
+            let edited = try #require(reopened.items.first { $0.id == nul.id })
+            #expect(reopened.fullText(for: nul.id) == edit)
+            #expect(edited.isPreviewTruncated)
+        }
+
+        @Test func batchTailLookupCancelsObsoleteQueries() async throws {
+            let history = try History()
+            for index in 0..<40 {
+                history.store.addText(String(repeating: "x", count: 1400) + String(index), sourceBundleID: nil)
+            }
+            let store = history.store
+            var published: [(query: String, ids: [UUID])] = []
+            store.onSearchResultsChanged = { query, _, current in
+                published.append((query, current.map(\.id)))
+            }
+
+            #expect(store.search("20", filter: .all).isEmpty)
+            let obsoleteTask = try #require(store.tailSearchTask)
+            #expect(store.search("39", filter: .all).isEmpty)
+            #expect(obsoleteTask.isCancelled)
+            let activeTask = try #require(store.tailSearchTask)
+            await activeTask.value
+
+            let newestID = store.items[0].id
+            #expect(store.search("39", filter: .all).map(\.id) == [newestID])
+            #expect(store.tailSearchTask == nil)
+            #expect(published.map(\.query) == ["39"])
+            #expect(published.first?.ids == [newestID])
+
+            store.setTextSearchActive(false)
+            let match25 = try #require(store.items.first { store.fullText(for: $0.id)?.hasSuffix("25") == true })
+            #expect(store.search("25", filter: .all).map(\.id) == [match25.id])
+            #expect(store.tailSearchTask == nil)
+        }
+
+        @Test func largeTextUsesBoundedPreviewsLosslesslyAcrossReloadSearchDedupAndEdit() throws {
+            let history = try History()
+            let store = history.store
+            let prefix = String(repeating: "a", count: ClipboardStore.previewLimit - 1)
+            let emoji = "👩‍💻"
+            let tail = "TAIL_NEEDLE_98765"
+            let large = prefix + emoji + String(repeating: "b", count: 9_000) + tail
+            try #require(large.count > 10_000)
+
+            let exact = String(repeating: "e", count: ClipboardStore.previewLimit)
+            let overOne = exact + "z"
+            store.addText(exact, sourceBundleID: nil)
+            store.addText(overOne, sourceBundleID: nil)
+            store.addText(large, sourceBundleID: nil)
+
+            let live = try #require(store.items.first)
+            #expect(live.isPreviewTruncated)
+            #expect(live.text == prefix)
+            #expect((live.text?.count ?? .max) <= ClipboardStore.previewLimit)
+            #expect((live.text?.unicodeScalars.count ?? .max) <= ClipboardStore.previewLimit)
+            #expect(store.resolvedText(for: live) == large)
+
+            let reopened = history.reopen()
+            reopened.load()
+            let reloaded = try #require(reopened.items.first)
+            #expect(reloaded.id == live.id)
+            #expect(reloaded.isPreviewTruncated)
+            #expect(reloaded.text == prefix)
+            #expect(reopened.fullText(for: reloaded.id) == large)
+            #expect(reopened.resolvedText(for: reloaded) == large)
+            #expect(reopened.resolvedText(for: reloaded)?.utf8.elementsEqual(large.utf8) == true)
+
+            let overOneReloaded = reopened.items[1]
+            #expect(overOneReloaded.isPreviewTruncated)
+            #expect(overOneReloaded.text == exact)
+            #expect(reopened.resolvedText(for: overOneReloaded) == overOne)
+
+            let exactReloaded = reopened.items[2]
+            #expect(!exactReloaded.isPreviewTruncated)
+            #expect(exactReloaded.text == exact)
+
+            // Dedup checks full SQLite text, not only the truncated preview.
+            reopened.addText(large, sourceBundleID: nil)
+            #expect(reopened.items.count == 3)
+            let different = prefix + emoji + String(repeating: "b", count: 9_000) + "OTHER_MARKER_11111"
+            reopened.addText(different, sourceBundleID: nil)
+            #expect(reopened.items.count == 4)
+
+            // FTS hit past the preview boundary returns a bounded preview and lossless full text.
+            let ftsMatch = try #require(reopened.search(tail, filter: .all).first)
+            #expect(ftsMatch.id == reloaded.id)
+            #expect(ftsMatch.isPreviewTruncated)
+            #expect(ftsMatch.text == prefix)
+            #expect(reopened.resolvedText(for: ftsMatch) == large)
+
+            // Short query (< 3 chars) matches both unpinned (fallbackSearch) and pinned truncated rows.
+            #expect(reopened.search("98", filter: .all).map(\.id) == [reloaded.id])
+            reopened.togglePinned(reloaded)
+            #expect(reopened.search("98", filter: .all).map(\.id) == [reloaded.id])
+
+            // Updating only the tail past the preview boundary persists losslessly.
+            let updatedLarge =
+                prefix + emoji + String(repeating: "b", count: 9_000) + "UPDATED_TAIL_54321"
+            let updated = try #require(try reopened.updateText(updatedLarge, of: reloaded))
+            #expect(updated.isPreviewTruncated)
+            #expect(updated.text == prefix)
+            #expect(reopened.resolvedText(for: updated) == updatedLarge)
+            #expect(reopened.search("UPDATED_TAIL_54321", filter: .all).map(\.id) == [reloaded.id])
+
+            let finalStore = history.reopen()
+            finalStore.load()
+            let finalItem = try #require(finalStore.items.first { $0.id == reloaded.id })
+            #expect(finalItem.isPreviewTruncated)
+            #expect(finalStore.resolvedText(for: finalItem) == updatedLarge)
         }
 
         @Test func editingOutsideTheResidentWindowUpdatesTheSearchMemo() async throws {

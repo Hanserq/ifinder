@@ -50,6 +50,10 @@ struct MainAppStatus: Codable, Equatable, Sendable {
     var vaultScanner = NSFWContentScanner.Status()
     var privateVault = PrivateVaultService.Status()
     var vaultImport: VaultImportCoordinator.Progress?
+    var vaultItemsRevision: UInt64 = 0
+    var vaultItemsCount = 0
+    var vaultScannerCandidatesRevision: UInt64 = 0
+    var vaultScannerCandidateCount = 0
     var cloudSync = CloudSync()
     var dictationModels = DictationModels()
     var mcpStatuses: [UUID: MCPServerStatus] = [:]

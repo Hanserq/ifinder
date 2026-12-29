@@ -30,6 +30,7 @@ final class HotKeyManager {
     var onRunWindowLayout: ((UUID) -> Void)?
     var onEnterRoom: ((UUID) -> Void)?
     var onRunCustomWindowSize: ((UUID) -> Void)?
+    var onActivateMoodMode: ((UUID) -> Void)?
     var onOpenQuicklink: ((UUID) -> Void)?
     var onRunQuickAction: ((UUID) -> Void)?
     var onRunAppleShortcut: ((UUID) -> Void)?
@@ -106,6 +107,7 @@ final class HotKeyManager {
     private let boundWindowLayoutKey = "boundWindowLayoutIDs"
     private let boundWindowRoomKey = "boundWindowRoomIDs"
     private let boundCustomWindowSizeKey = "boundCustomWindowSizeIDs"
+    private let boundMoodModeKey = "boundMoodModeIDs"
     private let boundAppleShortcutKey = "boundAppleShortcutIDs"
     private let boundExtensionCommandKey = "boundExtensionCommandIDs"
     private let boundSnippetKey = "boundSnippetIDs"
@@ -121,7 +123,8 @@ final class HotKeyManager {
 
     func load(
         customCommandIDs: Set<UUID>, quicklinkIDs: Set<UUID>?, windowLayoutIDs: Set<UUID>,
-        windowRoomIDs: Set<UUID>, customWindowSizeIDs: Set<UUID>, quickActionIDs: Set<UUID>?
+        windowRoomIDs: Set<UUID>, customWindowSizeIDs: Set<UUID>, quickActionIDs: Set<UUID>?,
+        moodModeIDs: Set<UUID>? = nil
     ) {
         prune(key: boundCustomCommandKey, live: customCommandIDs) { .customCommand(id: $0) }
         prune(key: boundQuicklinkKey, live: quicklinkIDs) { .quicklink(id: $0) }
@@ -130,6 +133,7 @@ final class HotKeyManager {
         prune(key: boundCustomWindowSizeKey, live: customWindowSizeIDs) {
             .customWindowSize(id: $0)
         }
+        prune(key: boundMoodModeKey, live: moodModeIDs) { .moodMode(id: $0) }
         prune(key: boundQuickActionKey, live: quickActionIDs) { .quickAction(id: $0) }
         // After the prunes, so a dropped record can't survive in memory this session.
         for action in candidateActions { bindings[action] = storedBinding(for: action) }
@@ -173,6 +177,8 @@ final class HotKeyManager {
     var boundWindowRoomIDs: [UUID] { boundIDs(key: boundWindowRoomKey) }
 
     var boundCustomWindowSizeIDs: [UUID] { boundIDs(key: boundCustomWindowSizeKey) }
+
+    var boundMoodModeIDs: [UUID] { boundIDs(key: boundMoodModeKey) }
 
     var boundQuickActionIDs: [UUID] { boundIDs(key: boundQuickActionKey) }
 
@@ -232,6 +238,7 @@ final class HotKeyManager {
                 touchesModifierTaps || bindings[action]?.usesModifierTapMonitor == true
                 || binding?.usesModifierTapMonitor == true
             bindings[action] = binding
+            suppressedActions.remove(action)
             center.unregister(id: action.defaultsKey)
             register(action)
         }
@@ -249,6 +256,7 @@ final class HotKeyManager {
     }
 
     func setBinding(_ binding: HotKeyBinding?, for action: HotKeyAction) {
+        if binding == nil, recordingAction == action { recordingAction = nil }
         if let onBindingEdit {
             onBindingEdit(action, binding)
             return
@@ -267,6 +275,7 @@ final class HotKeyManager {
             defaults.removeObject(forKey: action.defaultsKey)
         }
         revision &+= 1
+        suppressedActions.remove(action)
         // Unregister unconditionally: the previous binding may have been a combo.
         center.unregister(id: action.defaultsKey)
         register(action)
@@ -288,6 +297,8 @@ final class HotKeyManager {
             index(id, bound: binding != nil, key: boundWindowRoomKey)
         case .customWindowSize(let id):
             index(id, bound: binding != nil, key: boundCustomWindowSizeKey)
+        case .moodMode(let id):
+            index(id, bound: binding != nil, key: boundMoodModeKey)
         case .appleShortcut(let id):
             index(id, bound: binding != nil, key: boundAppleShortcutKey)
         case .extensionCommand(let id):
@@ -326,17 +337,30 @@ final class HotKeyManager {
     /// A refused combo must leave Carbon, which otherwise swallows the key in every other app.
     func applyAllowance() {
         var changed = false
-        for action in candidateActions where binding(for: action)?.shortcut != nil {
+        var modifierTapChanged = false
+        for action in candidateActions {
+            guard let binding = binding(for: action) else { continue }
             let allowed = allowsAction?(action) ?? true
-            guard allowed == suppressedActions.contains(action) else { continue }
-            changed = true
-            if allowed {
-                register(action)
-            } else {
-                center.unregister(id: action.defaultsKey)
-                suppressedActions.insert(action)
+            if binding.shortcut != nil {
+                guard allowed == suppressedActions.contains(action) else { continue }
+                changed = true
+                if allowed {
+                    register(action)
+                } else {
+                    center.unregister(id: action.defaultsKey)
+                    suppressedActions.insert(action)
+                }
+            } else if binding.usesModifierTapMonitor {
+                guard allowed == suppressedActions.contains(action) else { continue }
+                modifierTapChanged = true
+                if allowed {
+                    suppressedActions.remove(action)
+                } else {
+                    suppressedActions.insert(action)
+                }
             }
         }
+        if modifierTapChanged { syncModifierTaps() }
         if changed, secureInputEquivalentsIncludeShift != nil { syncSecureInputEquivalents() }
     }
 
@@ -434,6 +458,7 @@ final class HotKeyManager {
         actions += boundWindowLayoutIDs.map { .windowLayout(id: $0) }
         actions += boundWindowRoomIDs.map { .windowRoom(id: $0) }
         actions += boundCustomWindowSizeIDs.map { .customWindowSize(id: $0) }
+        actions += boundMoodModeIDs.map { .moodMode(id: $0) }
         actions += boundAppleShortcutIDs.map { .appleShortcut(id: $0) }
         actions += boundExtensionCommandIDs.map { .extensionCommand($0) }
         actions += boundSnippetIDs.map { .snippet(id: $0) }
@@ -465,6 +490,8 @@ final class HotKeyManager {
             return displayName?(action) ?? String(localized: "Room")
         case .customWindowSize:
             return displayName?(action) ?? String(localized: "Custom Size")
+        case .moodMode:
+            return displayName?(action) ?? String(localized: "Mood Mode")
         case .quicklink:
             return displayName?(action) ?? String(localized: "Quicklink")
         case .quickAction:
@@ -501,11 +528,18 @@ final class HotKeyManager {
         for action in candidateActions {
             guard let binding = binding(for: action), binding.usesModifierTapMonitor else { continue }
             if action == .dictation, !dictationEnabled { continue }
+            guard allowsAction?(action) ?? true else {
+                suppressedActions.insert(action)
+                continue
+            }
+            suppressedActions.remove(action)
             if action == .dictation, dictationHoldToTalk {
                 guard holdKey != nil, conflictOwner(of: binding, excluding: action) == nil else {
                     continue
                 }
             }
+            // Keep the first owner rather than silently overwriting a duplicate modifier tap.
+            guard modifierTaps[binding] == nil else { continue }
             modifierTaps[binding] = action
         }
         modifierTapMonitor.update(
@@ -528,6 +562,7 @@ final class HotKeyManager {
         case .windowLayout(let id): onRunWindowLayout?(id)
         case .windowRoom(let id): onEnterRoom?(id)
         case .customWindowSize(let id): onRunCustomWindowSize?(id)
+        case .moodMode(let id): onActivateMoodMode?(id)
         case .quicklink(let id): onOpenQuicklink?(id)
         case .quickAction(let id): onRunQuickAction?(id)
         case .appleShortcut(let id): onRunAppleShortcut?(id)
@@ -569,7 +604,10 @@ final class HotKeyManager {
         guard let live else { return }
         let stored = Set(boundIDs(key: key))
         for id in stored.subtracting(live) {
-            defaults.removeObject(forKey: action(id).defaultsKey)
+            let removed = action(id)
+            if recordingAction == removed { recordingAction = nil }
+            suppressedActions.remove(removed)
+            defaults.removeObject(forKey: removed.defaultsKey)
         }
         persist(stored.intersection(live), key: key)
     }

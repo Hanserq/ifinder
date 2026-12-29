@@ -68,7 +68,7 @@ enum ClipboardFilter: CaseIterable, Sendable {
 
 extension ClipboardItem {
     /// What a text entry holds; `Kind` says how an entry is stored, this says what it is.
-    enum TextForm: Sendable {
+    enum TextForm: Hashable, Sendable {
         case plain
         case color
         case link
@@ -76,13 +76,15 @@ extension ClipboardItem {
     }
 
     var colorValue: ColorValue? {
-        guard kind == .text, let text else { return nil }
+        guard kind == .text, !isPreviewTruncated, let text else { return nil }
         return ColorValue.parse(text)
     }
 
     /// Derived and never persisted, so reclassifying is a code change rather than a migration.
     var textForm: TextForm? {
-        guard kind == .text, let text else { return nil }
+        guard kind == .text else { return nil }
+        if isPreviewTruncated { return previewForm ?? .plain }
+        guard let text else { return nil }
         return Self.classify(text)
     }
 
@@ -97,7 +99,7 @@ extension ClipboardItem {
         "au", "nz", "ca", "mx", "br", "ar", "za"
     ]
 
-    private static func classify(_ text: String) -> TextForm {
+    static func classify(_ text: String) -> TextForm {
         // `utf8.count` is O(1); `count` would walk graphemes across a multi-MB copy.
         guard text.utf8.count <= detectionLimit else { return .plain }
         let token = text.trimmingCharacters(in: .whitespacesAndNewlines)

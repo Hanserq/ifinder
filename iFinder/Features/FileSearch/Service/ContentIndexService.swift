@@ -38,6 +38,7 @@ final class ContentIndexService {
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var deletionTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var purgeTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingFolders = Set<String>()
     @ObservationIgnored private var powerRetryTask: Task<Void, Never>?
     @ObservationIgnored private var activePolicy: FileSearchPolicy?
@@ -46,6 +47,7 @@ final class ContentIndexService {
     @ObservationIgnored private var modelPath = ""
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private let databaseURL: URL
+    @ObservationIgnored private let purgeRetryDelay: Duration
     @ObservationIgnored private let sceneEngine = SceneEngine(configuration: .persistentVisionFallback)
     @ObservationIgnored let gemmaEngine = EmbeddingGemmaEngine()
     @ObservationIgnored private var activeWeights: EmbeddingGemmaEngine.WeightPair?
@@ -54,9 +56,16 @@ final class ContentIndexService {
     init(
         databaseURL: URL = AppPaths.applicationSupport()
             .appending(path: "ContentIndex", directoryHint: .isDirectory)
-            .appending(path: ContentIndexStore.defaultFileName, directoryHint: .notDirectory)
+            .appending(path: ContentIndexStore.defaultFileName, directoryHint: .notDirectory),
+        store: ContentIndexStore? = nil,
+        purgeRetryDelay: Duration = .milliseconds(250)
     ) {
         self.databaseURL = databaseURL
+        self.purgeRetryDelay = purgeRetryDelay
+        if let store {
+            self.store = store
+            self.coordinator = ContentIndexCoordinator(store: store)
+        }
     }
 
     func apply(enabled: Bool, policy: FileSearchPolicy, modelPath: String, allowBattery: Bool = false) {
@@ -93,6 +102,7 @@ final class ContentIndexService {
         guard enabled, !policy.roots.isEmpty else {
             cancelActiveWork()
             if enabledChanged || !enabled || policyChanged {
+                cancelPurgeTasks()
                 let coordinator = self.coordinator
                 let store = self.store
                 self.coordinator = nil
@@ -175,6 +185,7 @@ final class ContentIndexService {
 
     func clearIndex() {
         cancelActiveWork()
+        cancelPurgeTasks()
         status.lastError = nil
         guard let coordinator else {
             status.stats = ContentIndexStats()
@@ -189,13 +200,49 @@ final class ContentIndexService {
     }
 
     func purgePath(_ path: String, isDirectory: Bool) {
-        guard let coordinator else { return }
-        let ticket = revision
-        Task { [weak self] in
-            await coordinator.purgePath(path, isDirectory: isDirectory)
-            guard let self, self.revision == ticket else { return }
-            self.status.stats = await coordinator.stats()
+        guard let coordinator else {
+            if isEnabled || FileManager.default.fileExists(atPath: databaseURL.path) {
+                status.lastError =
+                    "Couldn’t remove vaulted content from search because the content index is unavailable. Clear the content index in Settings."
+            }
+            return
         }
+        let taskID = UUID()
+        let ticket = revision
+        let baseDelay = purgeRetryDelay
+        let task = Task { [weak self] in
+            defer { self?.purgeTasks.removeValue(forKey: taskID) }
+            // Retry a transient writer conflict even if a scan or pause changes the revision.
+            // A replacement store must never receive a stale removal request.
+            for attempt in 0...2 {
+                guard let self, self.coordinator === coordinator, !Task.isCancelled else { return }
+                do {
+                    try await coordinator.purgePath(path, isDirectory: isDirectory)
+                    let stats = await coordinator.stats()
+                    guard self.coordinator === coordinator, !Task.isCancelled, self.revision == ticket else { return }
+                    self.status.stats = stats
+                    return
+                } catch {
+                    guard attempt < 2 else {
+                        if self.coordinator === coordinator, !Task.isCancelled {
+                            self.status.lastError = "Couldn’t remove vaulted content from search. Clear the content index in Settings."
+                        }
+                        return
+                    }
+                    do {
+                        try await Task.sleep(for: baseDelay * (attempt + 1))
+                    } catch {
+                        return
+                    }
+                }
+            }
+        }
+        purgeTasks[taskID] = task
+    }
+
+    private func cancelPurgeTasks() {
+        for task in purgeTasks.values { task.cancel() }
+        purgeTasks.removeAll()
     }
 
     func refreshFolders(_ folders: [String]) {
@@ -225,7 +272,8 @@ final class ContentIndexService {
             self.pendingFolders.removeAll()
             let provider = self.activeWeights.map { self.gemmaEngine.contentProvider(weights: $0) }
             let updated = await coordinator.refreshFolders(
-                folders, policy: policy, maxFiles: .max, embeddingProvider: provider)
+                folders, policy: policy, maxFiles: .max, embeddingProvider: provider,
+                respectThrottle: true, allowBattery: self.allowBattery)
             guard !Task.isCancelled, self.revision == ticket else { return }
             self.status.stats = updated
             // Directory-level FSEvents can cover newly added subfolders and videos.

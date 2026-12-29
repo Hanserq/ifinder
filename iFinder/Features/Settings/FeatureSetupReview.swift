@@ -4,7 +4,7 @@ struct FeatureSetupReview: View {
     let features: Set<SetupFeature>
     var expansion: Binding<Bool>?
     let showSettings: (SettingsTab, SettingsTarget?) -> Void
-    @Environment(SnippetCoordinator.self) private var snippets
+    @Environment(AppCore.self) private var core
     @Environment(AppSettings.self) private var settings
     @Environment(VisibilityStore.self) private var visibility
     @Environment(HotKeyManager.self) private var hotKeys
@@ -59,7 +59,7 @@ struct FeatureSetupReview: View {
                 LabeledContent {
                     switch feature {
                     case .pane(.snippets):
-                        Button("Set Up…") { snippets.setSnippetsEnabled(true) }
+                        Button("Set Up…") { core.snippetCoordinator.setSnippetsEnabled(true) }
                     case .pane(.notes):
                         Button("Turn On") { settings.notesEnabled = true }
                     case .pane(.windowManagement):

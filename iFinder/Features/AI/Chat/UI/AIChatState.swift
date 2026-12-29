@@ -102,6 +102,7 @@ final class AIChatState {
             instructions: instructions,
             messages: session.requestMessages(textBudget: contextBudget), webSearch: webSearch,
             conversationID: session.id)
+        discardPendingText()
         session.append(ChatMessage(role: .assistant, text: "", state: .streaming))
         session.preset?.toolScope = toolScope
         isStreaming = true
@@ -238,6 +239,7 @@ final class AIChatState {
     }
 
     private func receive(_ event: AIStreamEvent) {
+        guard isStreaming else { return }
         switch event {
         case .text(let text):
             guard let last = session.messages.last, last.role == .assistant else { return }
@@ -358,6 +360,7 @@ final class AIChatState {
         history.save(session)
         isStreaming = false
         isThinking = false
+        reasoningStartedAt = nil
         replyTask = nil
         if state == .complete { onReplyFinished?(self) }
     }

@@ -3,6 +3,23 @@ import SwiftUI
 
 // The few pieces more than one Settings pane or editor needs; everything else stays feature-owned.
 
+/// Monochrome line-art icon for the Settings sidebar that blends directly into the black/milk ground.
+struct SettingsSidebarIcon: View {
+    let tab: SettingsTab
+    var isSelected = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let isDark = scheme == .dark
+        Image(systemName: tab.sidebarSystemImage)
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: 14.5, weight: isSelected ? .medium : .regular))
+            .foregroundStyle(isDark ? Color.white.opacity(isSelected ? 1.0 : 0.86) : Color.primary.opacity(isSelected ? 1.0 : 0.78))
+            .frame(width: Theme.Size.settingsRowIcon, height: Theme.Size.settingsRowIcon)
+            .accessibilityHidden(true)
+    }
+}
+
 struct SettingsTabIcon: View {
     let tab: SettingsTab
     var size = Theme.Size.settingsRowIcon

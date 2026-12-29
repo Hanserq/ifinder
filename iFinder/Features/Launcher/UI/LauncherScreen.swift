@@ -75,9 +75,11 @@ struct LauncherScreen: PaletteScreen {
             }
             return core.customCommands.command(entryID: id).map(AppEntry.init)
         }.flatMap { $0.name == vm.query ? $0 : nil }
-        let utilityEntries = pinned == nil ? core.launcherUtilities.entries(for: vm.query) : []
+        let special = pinned == nil && (vm.invokedTool != nil
+            || !appIndex.hasVisibleAlias(vm.query, visibility: visibility))
+        let utilityEntries = special ? core.launcherUtilities.entries(for: vm.query) : []
         let webEntries =
-            pinned == nil && utilityEntries.isEmpty ? core.webSuggest.entries(for: vm.query) : []
+            special && utilityEntries.isEmpty ? core.webSuggest.entries(for: vm.query) : []
         let specialEntries = utilityEntries.isEmpty ? webEntries : utilityEntries
         if !specialEntries.isEmpty {
             self.results = specialEntries

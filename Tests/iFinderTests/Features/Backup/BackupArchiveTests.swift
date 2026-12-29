@@ -233,6 +233,75 @@ extension BackupSuite {
             #expect(!FileManager.default.fileExists(atPath: path))
         }
 
+        @Test func moodModesAndShortcutsRoundTripWithoutCopyingActiveSnapshot() throws {
+            let srcPrefs = try ScratchDefaults("mood-backup-src")
+            let dstPrefs = try ScratchDefaults("mood-backup-dst")
+            let customID = UUID()
+            let danglingID = UUID()
+            let customMode = MoodMode(
+                id: customID,
+                name: "Deep Work",
+                symbol: "laptopcomputer",
+                tint: .indigo,
+                hideDesktopIcons: true,
+                appearance: .dark,
+                muteMicrophone: true,
+                keepAwakeMinutes: 90,
+                lockPrivateVault: false,
+                distractionAction: .hide,
+                distractionBundleIDs: ["com.tinyspeck.slackmacgap"],
+                focusShortcutName: "Work Focus")
+            let unsafeMode = MoodMode(
+                id: UUID(),
+                name: "Flag Injection",
+                symbol: "sparkles",
+                tint: .gray,
+                focusShortcutName: "--dangerous")
+
+            let srcSnapshot = MoodSnapshot(previousDesktopIconsVisible: true, previousDarkMode: false)
+            srcPrefs.defaults.set(customID.uuidString, forKey: "moodModes.activeModeID")
+            srcPrefs.defaults.set(try JSONEncoder().encode(srcSnapshot), forKey: "moodModes.snapshot")
+            let srcService = MoodModeService(defaults: srcPrefs.defaults)
+            srcService.addMode(customMode)
+            srcService.addMode(unsafeMode)
+            let srcHotKeys = HotKeyManager(defaults: srcPrefs.defaults, center: FakeHotKeyCenter())
+            srcHotKeys.setBinding(.globe, for: .moodMode(id: customID))
+            srcHotKeys.setBinding(.doubleGlobe, for: .moodMode(id: MoodMode.focusID))
+
+            var outgoing = SettingsBackup()
+            outgoing.gatherMoodModes(from: srcService, hotKeys: srcHotKeys)
+            let encoded = try outgoing.encoded()
+            let jsonText = try #require(String(data: encoded, encoding: .utf8))
+            #expect(!jsonText.contains("snapshot"))
+            #expect(!jsonText.contains("activeModeID"))
+
+            var decoded = try SettingsBackup(json: encoded)
+            // Append a duplicate mode and a dangling hotkey to confirm restore validates IDs.
+            decoded.moodModes?.append(customMode)
+            decoded.hotkeys?.moodModes?[danglingID.uuidString.lowercased()] = .doubleTap(.option)
+            let slice = try #require(decoded.slice(for: .configuration))
+
+            let dstSnapshot = MoodSnapshot(previousDesktopIconsVisible: false)
+            dstPrefs.defaults.set(try JSONEncoder().encode(dstSnapshot), forKey: "moodModes.snapshot")
+            let dstService = MoodModeService(defaults: dstPrefs.defaults)
+            let dstHotKeys = HotKeyManager(defaults: dstPrefs.defaults, center: FakeHotKeyCenter())
+
+            var summary = SettingsBackup.ApplySummary()
+            slice.applyMoodModes(to: dstService, hotKeys: dstHotKeys, into: &summary)
+
+            #expect(dstService.modes.filter { $0.id == customID }.count == 1)
+            #expect(dstService.modes.first { $0.id == customID } == customMode)
+            #expect(dstService.modes.first { $0.id == unsafeMode.id }?.focusShortcutName == nil)
+            #expect(dstHotKeys.binding(for: .moodMode(id: customID)) == .globe)
+            #expect(dstHotKeys.binding(for: .moodMode(id: MoodMode.focusID)) == .doubleGlobe)
+            #expect(dstHotKeys.binding(for: .moodMode(id: danglingID)) == nil)
+            #expect(dstService.activeModeID == nil)
+            #expect(dstService.snapshot == dstSnapshot)
+            #expect(summary.moodModes == dstService.modes.count)
+            #expect(summary.hotkeys == 2)
+            #expect(summary.missingTargets == 1)
+        }
+
         private func archiveWithOneEntry(
             named name: String, write: (ArchiveStream) throws -> Void
         ) throws -> URL {
@@ -256,7 +325,9 @@ extension BackupSuite {
             backup.hotkeys = SettingsBackup.HotkeyBackup(
                 togglePalette: .globe, commands: [:], apps: [:], panes: [:],
                 customCommands: [UUID().uuidString: .doubleGlobe], systemActions: [:], windowCommands: [:],
-                quicklinks: [:], windowLayouts: [:], windowRooms: [:], customWindowSizes: [:])
+                quicklinks: [:], windowLayouts: [:], windowRooms: [:], customWindowSizes: [:],
+                moodModes: [MoodMode.focusID.uuidString.lowercased(): .globe])
+            backup.moodModes = MoodMode.builtInDefaults
             backup.customCommands = [CustomCommand(name: "Crafted", command: "echo crafted")]
             backup.quicklinks = []
             backup.windowLayouts = []

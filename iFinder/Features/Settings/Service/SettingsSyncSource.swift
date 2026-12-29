@@ -46,17 +46,17 @@ final class SettingsSyncSource: SyncSource {
 
     func apply(_ changes: SyncChanges) async -> Set<String> {
         var issues: [SettingsFileIssue] = []
-        for (key, payload) in changes.upserts {
-            if key == SyncSettingScope.launchAtLoginKey {
-                if let enabled = SyncPayload.decode(Bool.self, from: payload),
-                    enabled != settings.launchAtLogin
-                {
-                    settings.launchAtLogin = enabled
-                }
-                continue
-            }
-            guard
-                let binding = bindings[key],
+        let login = SyncSettingScope.launchAtLoginKey
+        if let payload = changes.upserts[login],
+            let enabled = SyncPayload.decode(Bool.self, from: payload),
+            enabled != settings.launchAtLogin
+        {
+            settings.launchAtLogin = enabled
+        }
+        // Apply in schema order so definitions (e.g. mood modes) land before their shortcuts.
+        for key in SettingsFileKey.allCases {
+            guard let payload = changes.upserts[key.rawValue],
+                let binding = bindings[key.rawValue],
                 let value = (try? SettingsFileFormat.parse(payload))?.values[binding.key]
             else { continue }
             issues += binding.write(value)
@@ -95,6 +95,11 @@ final class SettingsSyncSource: SyncSource {
             else { return [] }
             feature = .pane(.windowManagement)
             usesModifier = key == .windowShortcuts && members.contains { isModifier($0.value) }
+        case .moodModeShortcuts:
+            guard let members = value.members, members.contains(where: { $0.value.string != nil })
+            else { return [] }
+            feature = .pane(.systemActions)
+            usesModifier = members.contains { isModifier($0.value) }
         default:
             guard let owner = launcherFeature(for: key), let members = value.members,
                 members.contains(where: {
@@ -110,7 +115,8 @@ final class SettingsSyncSource: SyncSource {
     private static func launcherFeature(for key: SettingsFileKey) -> SetupFeature? {
         switch key {
         case .applications: return .pane(.applications)
-        case .systemActions: return .pane(.systemActions)
+        case .systemActions, .systemActionCommands: return .pane(.systemActions)
+        case .extensionCommands: return .pane(.extensions)
         case .systemSettings: return .pane(.systemSettings)
         case .builtInCommands: return .pane(.commands)
         case .quicklinkCommands: return .pane(.quicklinks)

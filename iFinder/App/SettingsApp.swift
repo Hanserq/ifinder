@@ -25,7 +25,10 @@ struct SettingsApp: App {
     }
 }
 
+@MainActor
 final class SettingsAppDelegate: NSObject, NSApplicationDelegate {
+    private var session: SettingsCore?
+
     /// Before any window: built first, one joins a fullscreen Space its menus never reach.
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -34,7 +37,9 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AppCore.shared.startSettings()
+        let session = SettingsCore(core: .shared)
+        self.session = session
+        session.start()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -59,6 +64,110 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        AppCore.shared.prepareSettingsForTermination()
+        session?.stop()
+        session = nil
+    }
+}
+
+
+/// Child-only lifecycle. The main app owns capture, indexing, registration and timer work.
+/// Editors still share their existing store implementations and the window dies with the link.
+@MainActor
+final class SettingsCore {
+    private unowned let core: AppCore
+    private var reloaders: [() -> Void] = []
+    private var pane: SettingsTab?
+    private var snippetLoad: Task<Void, Never>?
+    private weak var index: AppIndex?
+
+    init(core: AppCore) { self.core = core }
+
+    func start() {
+        guard let transport = ProcessLink<SettingsWire.ToMainApp, SettingsWire.ToSettings>.standardIO()
+        else { return core.terminate() }
+        let link = MainAppLink(link: transport, mirror: core.makeSharedStateMirror, core: core)
+        core.attachSettings(self, link: link)
+        link.start()
+    }
+
+    func onDefaultsChange(_ reload: @escaping () -> Void) {
+        reloaders.append(reload)
+    }
+
+    func reloadDefaults() {
+        for reload in reloaders { reload() }
+    }
+
+    func attach(_ index: AppIndex) {
+        self.index = index
+        core.mainApp?.subscribe(.launcherRanking)
+        if let status = core.mainApp?.status { adoptCommands(status) }
+    }
+
+    func adoptCommands(_ status: MainAppStatus) {
+        index?.adoptCommands(hidden: status.hiddenCommands, unlisted: status.unlistedCommands)
+    }
+
+    func select(_ tab: SettingsTab) {
+        guard pane != tab else { return }
+        leavePane()
+        pane = tab
+        core.mainApp?.selectPane(tab)
+        switch tab {
+        case .calendar:
+            core.calendarStore.applyEnabled()
+        case .ai, .quickActions:
+            core.configureInstalledAI()
+            if tab == .ai {
+                core.chatPresets.load()
+                core.mainApp?.subscribe(.chatPresets)
+            } else {
+                core.mainApp?.subscribe(.customQuickActions)
+            }
+        case .quicklinks, .fallbacks, .windowManagement:
+            core.mainApp?.subscribe(.quicklinks)
+        case .snippets:
+            refreshSnippets()
+        default: break
+        }
+    }
+
+    func refreshSnippets() {
+        guard pane == .snippets else { return }
+        snippetLoad?.cancel()
+        let store = core.snippetsStore
+        let enabled = core.settings.snippetsEnabled
+        guard enabled else {
+            store.stop()
+            return
+        }
+        let repository = AppCore.snippetsRepository(for: core.settings)
+        snippetLoad = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await store.relocate(to: repository)
+            guard !Task.isCancelled, self?.pane == .snippets else { return }
+            await store.start()
+        }
+    }
+
+    private func leavePane() {
+        switch pane {
+        case .calendar, .permissions:
+            if pane == .calendar { core.calendarStore.stop() }
+        case .snippets:
+            snippetLoad?.cancel()
+            snippetLoad = nil
+            core.snippetsStore.stop()
+        case .ai, .quickActions:
+            core.chatGPTSubscription.stop()
+            core.installedAI.stop()
+        default: break
+        }
+        pane = nil
+    }
+
+    func stop() {
+        leavePane()
+        reloaders.removeAll()
     }
 }

@@ -16,16 +16,24 @@ struct MenuBarLabel: View {
     }()
 
     var body: some View {
-        Group {
-            if let icon = Self.icon {
-                Image(nsImage: icon)
-                    .renderingMode(.template)
-                    .interpolation(.high)
-            } else {
-                Image(systemName: "magnifyingglass")
+        let timerSummary = AppCore.shared.timer.menuBarSummary
+        HStack(spacing: 4) {
+            Group {
+                if let icon = Self.icon {
+                    Image(nsImage: icon)
+                        .renderingMode(.template)
+                        .interpolation(.high)
+                } else {
+                    Image(systemName: "magnifyingglass")
+                }
+            }
+            if let timerSummary {
+                Text(verbatim: timerSummary)
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
             }
         }
-        .accessibilityLabel(appName)
+        .accessibilityLabel(
+            timerSummary.map { Text(verbatim: "\(appName): \($0)") } ?? Text(verbatim: appName))
     }
 }
 
@@ -124,6 +132,30 @@ struct MenuBarMenu: View {
             AppCore.shared.privateVault.lock(closingViewer: true)
         } label: {
             Label("Lock Now", systemImage: "lock")
+        }
+        if let snapshot = AppCore.shared.timer.snapshot {
+            Divider()
+            Button {
+                if snapshot.isRunning {
+                    AppCore.shared.timer.pause()
+                } else {
+                    AppCore.shared.timer.resume()
+                }
+            } label: {
+                Label(
+                    snapshot.isRunning ? String(localized: "Pause Timer") : String(localized: "Resume Timer"),
+                    systemImage: snapshot.isRunning ? "pause.fill" : "play.fill")
+            }
+            Button {
+                AppCore.shared.timer.reset()
+            } label: {
+                Label(String(localized: "Reset Timer"), systemImage: "arrow.counterclockwise")
+            }
+            Button {
+                AppCore.shared.timer.stop()
+            } label: {
+                Label(String(localized: "Stop Timer"), systemImage: "stop.fill")
+            }
         }
         Divider()
         Button("Settings…") { AppCore.shared.settingsCoordinator.showSettings() }

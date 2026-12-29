@@ -1,7 +1,20 @@
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
 struct InstalledCLIProvider: AIProvider {
+    static let safetyInstructions = """
+        You are generating text inside iFinder. Do not invoke tools, read files, inspect the \
+        environment, access external resources, or modify anything. Use only the conversation and \
+        instructions in this request.
+        """
+    static let toolSafetyInstructions = """
+        You are generating text inside iFinder. The only tools you may use are the MCP tools \
+        supplied with this request, and you may use them for anything they offer. Do not run \
+        commands, read files, inspect the environment, access external resources, or modify \
+        anything except through them.
+        """
+
     private let runner: InstalledCLITurnRunner
 
     @MainActor
@@ -18,28 +31,132 @@ struct InstalledCLIProvider: AIProvider {
     func stream(_ request: AIRequest) -> AIProviderStream {
         runner.stream(request)
     }
+
+    static func arguments(
+        kind: InstalledAIKind,
+        model: String,
+        effort: String?,
+        workspace: URL,
+        promptFile: URL? = nil,
+        mcpConfig: URL? = nil,
+        attachments: [URL] = [],
+        activeServerHandles: [String] = [],
+        roundCap: Int? = 1,
+        hasManagedMCPPolicy: Bool = InstalledAIManager.hasManagedMCPPolicy
+    ) -> [String] {
+        switch kind {
+        case .claude:
+            var result = [
+                "-p",
+                "--model", model,
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                // A `-p` run omits thinking text unless a display is named; the setting is ignored.
+                "--thinking-display", "summarized",
+                "--verbose",
+                "--include-partial-messages",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+                "--tools", "",
+                // `--bare` is not among these: it refuses the OAuth sign-in this whole route reuses.
+                "--no-chrome",
+                "--system-prompt",
+                mcpConfig == nil ? safetyInstructions : toolSafetyInstructions
+            ]
+            if let mcpConfig {
+                result += ClaudeMCPLaunch.arguments(
+                    configurationPath: mcpConfig.path, handles: activeServerHandles,
+                    rounds: roundCap)
+            } else {
+                // A route with nothing to call keeps every tool off and the turn to one request.
+                result += ["--disallowedTools", "*", "--max-turns", "1"]
+                if !hasManagedMCPPolicy {
+                    result += ["--strict-mcp-config", "--mcp-config", #"{"mcpServers":{}}"#]
+                }
+            }
+            if let effort { result += ["--effort", effort] }
+            return result
+        case .openCode:
+            return [
+                "run", "--standalone",
+                "--format", "json",
+                "--thinking",
+                "--agent", InstalledAIKind.openCodeAgent,
+                "--model", effort.map { model + "#" + $0 } ?? model,
+                // A set title spares the turn a second model call to name its session.
+                "--title", "iFinder"
+            ] + attachments.flatMap { ["--file", $0.path] }
+        case .grok:
+            var result = [
+                "--prompt-file", promptFile?.path ?? "",
+                "--output-format", "streaming-messages-json",
+                "--include-partial-messages",
+                "--model", model,
+                "--max-turns", "1",
+                "--no-subagents",
+                "--disable-web-search",
+                "--no-plan",
+                "--permission-mode", "dontAsk",
+                "--tools", "",
+                "--deny", "*",
+                "--disallowed-tools", "Agent",
+                // strict refuses to start if /var/run/docker.sock is a symlink.
+                "--sandbox", "workspace",
+                "--verbatim",
+                "--cwd", workspace.path,
+                "--rules", safetyInstructions
+            ]
+            if let effort { result += ["--effort", effort] }
+            return result
+        case .cursor:
+            return [
+                "-p",
+                "--mode", "ask",
+                "--trust",
+                "--workspace", workspace.path,
+                "--model", model,
+                "--output-format", "stream-json",
+                "--stream-partial-output"
+            ]
+        case .codex:
+            return []
+        }
+    }
+
+    static func prompt(for request: AIRequest, hasTools: Bool = false) -> String {
+        var sections = [hasTools ? toolSafetyInstructions : safetyInstructions]
+        if let instructions = request.instructions?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !instructions.isEmpty
+        {
+            sections.append("Instructions:\n" + instructions)
+        }
+        for message in request.messages {
+            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let role: String
+            switch message.role {
+            case .system: role = "System instructions"
+            case .user: role = "User"
+            case .assistant: role = "Assistant"
+            case .tool: role = "Tool result"
+            }
+            sections.append(role + ":\n" + text)
+        }
+        return sections.joined(separator: "\n\n")
+    }
 }
 
 @MainActor
 private final class InstalledCLITurnRunner {
-    private static let safetyInstructions = """
-        You are generating text inside iFinder. Do not invoke tools, read files, inspect the \
-        environment, access external resources, or modify anything. Use only the conversation and \
-        instructions in this request.
-        """
-    private static let toolSafetyInstructions = """
-        You are generating text inside iFinder. The only tools you may use are the MCP tools \
-        supplied with this request, and you may use them for anything they offer. Do not run \
-        commands, read files, inspect the environment, access external resources, or modify \
-        anything except through them.
-        """
 
     private static var maximumPartialLineBytes: Int {
+        #if DEBUG
         if let raw = ProcessInfo.processInfo.environment["TC_INSTALLED_MAX_LINE_BYTES"],
             let value = Int(raw), value > 0
         {
             return value
         }
+        #endif
         return 8 * 1_048_576
     }
 
@@ -165,6 +282,10 @@ private final class InstalledCLITurnRunner {
         let prompt = prompt(for: request)
         let images = request.messages.last { $0.role == .user }?.images ?? []
         var files: [URL] = []
+        var didLaunch = false
+        defer {
+            if !didLaunch { Self.remove(files) }
+        }
         var configURL: URL?
         if !activeServers.isEmpty {
             let url = workspace.appending(path: ClaudeMCPLaunch.configurationFileName())
@@ -172,7 +293,6 @@ private final class InstalledCLITurnRunner {
                 try await Self.writePrivateFile(
                     Data(ClaudeMCPLaunch.configuration(servers: activeServers).utf8), to: url)
             } catch {
-                try? FileManager.default.removeItem(at: url)
                 activeServers = []
                 continuation.finish(
                     throwing: AIProviderError.unavailable(
@@ -188,7 +308,6 @@ private final class InstalledCLITurnRunner {
             do {
                 try await Self.writePrivateFile(Data(prompt.utf8), to: url)
             } catch {
-                try? FileManager.default.removeItem(at: url)
                 continuation.finish(
                     throwing: AIProviderError.unavailable(
                         String(localized: "iFinder could not write its private AI prompt.")))
@@ -202,6 +321,8 @@ private final class InstalledCLITurnRunner {
             do {
                 attachments = try await Self.writeAttachments(images, in: workspace)
             } catch {
+                Self.remove(files)
+                files.removeAll()
                 continuation.finish(
                     throwing: AIProviderError.unavailable(
                         String(localized: "iFinder could not write its private image attachments.")))
@@ -226,7 +347,6 @@ private final class InstalledCLITurnRunner {
             do {
                 openCodeConfiguration = try await connection.start()
             } catch {
-                Self.remove(files)
                 continuation.finish(throwing: error)
                 return
             }
@@ -258,7 +378,10 @@ private final class InstalledCLITurnRunner {
         }
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             Task { @MainActor in self?.consumeError(data, token: token) }
         }
         // Strong on purpose: the runner must outlive its provider to tear the turn down on exit.
@@ -270,7 +393,6 @@ private final class InstalledCLITurnRunner {
             stdout.fileHandleForReading.readabilityHandler = nil
             stderr.fileHandleForReading.readabilityHandler = nil
             process.terminationHandler = nil
-            Self.remove(files)
             continuation.finish(throwing: CancellationError())
             return
         }
@@ -280,12 +402,12 @@ private final class InstalledCLITurnRunner {
             stdout.fileHandleForReading.readabilityHandler = nil
             stderr.fileHandleForReading.readabilityHandler = nil
             process.terminationHandler = nil
-            Self.remove(files)
             continuation.finish(
                 throwing: AIProviderError.responseFailed(
                     String(localized: "\(kind.title) could not start: \(error.localizedDescription)")))
             return
         }
+        didLaunch = true
         privateFiles = files
         self.process = process
         self.bridge = bridge
@@ -326,11 +448,18 @@ private final class InstalledCLITurnRunner {
     /// Created `0600`: `createFile` writes a `0644` temporary first and restricts it after.
     nonisolated private static func writePrivateFile(_ data: Data, to url: URL) async throws {
         try await Task.detached {
-            let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            let descriptor = open(
+                url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
             let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            try file.write(contentsOf: data)
-            try file.close()
+            do {
+                try file.write(contentsOf: data)
+                try file.close()
+            } catch {
+                try? file.close()
+                try? FileManager.default.removeItem(at: url)
+                throw error
+            }
         }.value
     }
 
@@ -369,81 +498,10 @@ private final class InstalledCLITurnRunner {
     private var roundCap: Int? { activeServers.isEmpty ? 1 : toolServers?.rounds }
 
     private func arguments(promptFile: URL?, mcpConfig: URL?, attachments: [URL]) -> [String] {
-        switch kind {
-        case .claude:
-            var result = [
-                "-p",
-                "--model", model,
-                "--input-format", "stream-json",
-                "--output-format", "stream-json",
-                // A `-p` run omits thinking text unless a display is named; the setting is ignored.
-                "--thinking-display", "summarized",
-                "--verbose",
-                "--include-partial-messages",
-                "--no-session-persistence",
-                "--disable-slash-commands",
-                "--tools", "",
-                // `--bare` is not among these: it refuses the OAuth sign-in this whole route reuses.
-                "--no-chrome",
-                "--system-prompt",
-                mcpConfig == nil ? Self.safetyInstructions : Self.toolSafetyInstructions
-            ]
-            if let mcpConfig {
-                result += ClaudeMCPLaunch.arguments(
-                    configurationPath: mcpConfig.path, handles: activeServers.map(\.handle),
-                    rounds: roundCap)
-            } else {
-                // A route with nothing to call keeps every tool off and the turn to one request.
-                result += ["--disallowedTools", "*", "--max-turns", "1"]
-                result += InstalledAIManager.claudeWithoutMCPArguments
-            }
-            if let effort { result += ["--effort", effort] }
-            return result
-        case .openCode:
-            return [
-                "run", "--standalone",
-                "--format", "json",
-                "--thinking",
-                "--agent", InstalledAIKind.openCodeAgent,
-                "--model", effort.map { model + "#" + $0 } ?? model,
-                // A set title spares the turn a second model call to name its session.
-                "--title", "iFinder"
-            ] + attachments.flatMap { ["--file", $0.path] }
-        case .grok:
-            var result = [
-                "--prompt-file", promptFile?.path ?? "",
-                "--output-format", "streaming-messages-json",
-                "--include-partial-messages",
-                "--model", model,
-                "--max-turns", "1",
-                "--no-subagents",
-                "--disable-web-search",
-                "--no-plan",
-                "--permission-mode", "dontAsk",
-                "--tools", "",
-                "--deny", "*",
-                "--disallowed-tools", "Agent",
-                // strict refuses to start if /var/run/docker.sock is a symlink.
-                "--sandbox", "workspace",
-                "--verbatim",
-                "--cwd", workspace.path,
-                "--rules", Self.safetyInstructions
-            ]
-            if let effort { result += ["--effort", effort] }
-            return result
-        case .cursor:
-            return [
-                "-p",
-                "--mode", "ask",
-                "--trust",
-                "--workspace", workspace.path,
-                "--model", model,
-                "--output-format", "stream-json",
-                "--stream-partial-output"
-            ]
-        case .codex:
-            return []
-        }
+        InstalledCLIProvider.arguments(
+            kind: kind, model: model, effort: effort, workspace: workspace,
+            promptFile: promptFile, mcpConfig: mcpConfig, attachments: attachments,
+            activeServerHandles: activeServers.map(\.handle), roundCap: roundCap)
     }
 
     /// OpenCode takes its directory from `PWD` ahead of the real working directory.
@@ -455,28 +513,9 @@ private final class InstalledCLITurnRunner {
     }
 
     private func prompt(for request: AIRequest) -> String {
-        var sections = [
-            activeServers.isEmpty && toolSession?.tools.isEmpty != false
-                ? Self.safetyInstructions : Self.toolSafetyInstructions
-        ]
-        if let instructions = request.instructions?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !instructions.isEmpty
-        {
-            sections.append("Instructions:\n" + instructions)
-        }
-        for message in request.messages {
-            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            let role: String
-            switch message.role {
-            case .system: role = "System instructions"
-            case .user: role = "User"
-            case .assistant: role = "Assistant"
-            case .tool: role = "Tool result"
-            }
-            sections.append(role + ":\n" + text)
-        }
-        return sections.joined(separator: "\n\n")
+        InstalledCLIProvider.prompt(
+            for: request,
+            hasTools: !activeServers.isEmpty || toolSession?.tools.isEmpty == false)
     }
 
     private func consume(_ data: Data, token: TurnToken) {
@@ -603,15 +642,13 @@ private final class InstalledCLITurnRunner {
     }
 
     private func cancelActiveTurn() {
-        bridge?.stop()
-        bridge = nil
-        cancelConsents()
         continuation?.finish(throwing: CancellationError())
         continuation = nil
-        process?.terminate()
-        outputBuffer.removeAll(keepingCapacity: false)
-        errorBuffer.removeAll(keepingCapacity: false)
-        removePrivateFiles()
+        let previousProcess = process
+        // Delete any captured CLI session before clearing `turnSessionID` and `activeExecutable`.
+        deleteTurnSession()
+        cleanup()
+        previousProcess?.terminate()
     }
 
     private func removePrivateFiles() {
@@ -622,17 +659,18 @@ private final class InstalledCLITurnRunner {
     private func deleteTurnSession() {
         guard let sessionID = turnSessionID else { return }
         turnSessionID = nil
+        guard Self.isValidSessionID(sessionID) else { return }
         switch kind {
         case .openCode, .grok:
             guard let executable = activeExecutable else { return }
             let arguments =
                 kind == .grok
-                ? ["sessions", "delete", sessionID]
-                : ["session", "delete", sessionID, "--standalone"]
+                ? ["sessions", "delete", "--", sessionID]
+                : ["session", "delete", "--standalone", "--", sessionID]
             let workspace = workspace
             let environment = environment(for: executable)
             Task.detached {
-                Self.deleteCLISession(
+                await Self.deleteCLISession(
                     arguments: arguments, executable: executable, workspace: workspace,
                     environment: environment)
             }
@@ -644,37 +682,66 @@ private final class InstalledCLITurnRunner {
         }
     }
 
+    nonisolated private static func isValidSessionID(_ sessionID: String) -> Bool {
+        guard !sessionID.isEmpty, sessionID.utf8.count <= 256,
+            sessionID != ".", sessionID != "..",
+            sessionID.utf8.first != UInt8(ascii: "-")
+        else { return false }
+        return sessionID.utf8.allSatisfy { byte in
+            (0x30...0x39).contains(byte)
+                || (0x41...0x5A).contains(byte)
+                || (0x61...0x7A).contains(byte)
+                || byte == 0x2D
+                || byte == 0x5F
+        }
+    }
+
     nonisolated private static func deleteCLISession(
         arguments: [String], executable: URL, workspace: URL, environment: [String: String]
-    ) {
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.currentDirectoryURL = workspace
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.runObservingExit().wait()
+    ) async {
+        _ = await CommandProbe.run(
+            executable: executable,
+            arguments: arguments,
+            workspace: workspace,
+            environment: environment,
+            timeout: .seconds(10))
     }
 
     /// The CLI has no delete-chat; chats live under `~/.cursor/chats/<workspace>/<id>`.
     nonisolated private static func deleteCursorChat(_ sessionID: String, root: URL) {
+        guard isValidSessionID(sessionID) else { return }
         let fm = FileManager.default
+        var rootInfo = stat()
+        guard lstat(root.path, &rootInfo) == 0, rootInfo.st_mode & S_IFMT == S_IFDIR else {
+            return
+        }
         guard let workspaces = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         else { return }
         for workspace in workspaces {
-            try? fm.removeItem(
-                at: workspace.appending(path: sessionID, directoryHint: .isDirectory))
+            var workspaceInfo = stat()
+            guard lstat(workspace.path, &workspaceInfo) == 0,
+                workspaceInfo.st_mode & S_IFMT == S_IFDIR
+            else { continue }
+            let target = workspace.appending(path: sessionID, directoryHint: .isDirectory)
+            guard target.deletingLastPathComponent().standardizedFileURL
+                == workspace.standardizedFileURL
+            else { continue }
+            var targetInfo = stat()
+            guard lstat(target.path, &targetInfo) == 0,
+                targetInfo.st_mode & S_IFMT == S_IFDIR
+            else { continue }
+            try? fm.removeItem(at: target)
         }
     }
 
     private static func cursorChatsRoot() -> URL {
+        #if DEBUG
         if let override = ProcessInfo.processInfo.environment["TC_CURSOR_CHATS_ROOT"],
             !override.isEmpty
         {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        #endif
         return FileManager.default.homeDirectoryForCurrentUser.appending(
             path: ".cursor/chats", directoryHint: .isDirectory)
     }

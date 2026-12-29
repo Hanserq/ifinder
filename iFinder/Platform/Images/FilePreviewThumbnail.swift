@@ -10,6 +10,8 @@ enum FilePreviewThumbnail {
         cache.cached(url, maxPixel: maxPixel)
     }
 
+    static func purgeAll() { cache.purgeAll() }
+
     static func purgePreviews() {
         cache.purgePreviews()
     }

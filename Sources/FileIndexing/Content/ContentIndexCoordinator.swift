@@ -105,12 +105,12 @@ public actor ContentIndexCoordinator {
         try? await store.clear()
     }
 
-    public func purgePath(_ path: String, isDirectory: Bool) async {
+    public func purgePath(_ path: String, isDirectory: Bool) async throws {
         revision &+= 1
         if isDirectory {
-            try? await store.purgePathPrefix(path)
+            try await store.purgePathPrefix(path)
         } else {
-            try? await store.purgeFile(at: path)
+            try await store.purgeFile(at: path)
         }
     }
 
@@ -499,12 +499,14 @@ public actor ContentIndexCoordinator {
         _ folders: [String],
         policy: FileSearchPolicy,
         maxFiles: Int = 50,
-        embeddingProvider: ContentEmbeddingProvider? = nil
+        embeddingProvider: ContentEmbeddingProvider? = nil,
+        respectThrottle: Bool = true,
+        allowBattery: Bool = false
     ) async -> ContentIndexStats {
         let ticket = revision
         activePolicy = policy
         guard !policy.roots.isEmpty else { return await stats() }
-        if paused {
+        if paused || (respectThrottle && shouldThrottle(allowBattery: allowBattery)) {
             enqueueFolders(folders)
             return await stats()
         }
@@ -520,7 +522,9 @@ public actor ContentIndexCoordinator {
         var unprocessed = Set<String>()
         for rawFolder in batch {
             let folder = Self.canonicalFolder(rawFolder)
-            if Task.isCancelled || paused || revision != ticket {
+            if Task.isCancelled || paused || revision != ticket
+                || (respectThrottle && shouldThrottle(allowBattery: allowBattery))
+            {
                 unprocessed.insert(folder)
                 continue
             }
@@ -551,7 +555,9 @@ public actor ContentIndexCoordinator {
                 }
             }
             for name in names {
-                if Task.isCancelled || paused || revision != ticket || processed >= maxFiles {
+                if Task.isCancelled || paused || revision != ticket || processed >= maxFiles
+                    || (respectThrottle && shouldThrottle(allowBattery: allowBattery))
+                {
                     unprocessed.insert(folder)
                     break
                 }
@@ -582,7 +588,8 @@ public actor ContentIndexCoordinator {
     }
 
     private func enqueueFolders<S: Sequence>(_ folders: S) where S.Element == String {
-        for folder in folders where !folder.isEmpty {
+        for raw in folders where !raw.isEmpty {
+            let folder = Self.canonicalFolder(raw)
             if queuedFolders.contains(folder) { continue }
             if queuedFolders.count >= Self.maxQueuedFolders {
                 queuedOverflow = true

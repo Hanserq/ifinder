@@ -214,6 +214,7 @@ final class AIChatCoordinator {
                 message: String(localized: "“\(title)” will be removed. This can't be undone."),
                 symbol: "trash", confirmTitle: String(localized: "Delete"))
         else { return }
+        cancelNaming(id: id)
         core.chatGPTSubscription.turns.discardConversation(id: id)
         chats.delete(id: id)
     }
@@ -229,6 +230,7 @@ final class AIChatCoordinator {
                 symbol: "trash", confirmTitle: String(localized: "Delete All"))
         else { return }
         for conversation in core.chatHistory.conversations where !conversation.isPinned {
+            cancelNaming(id: conversation.id)
             core.chatGPTSubscription.turns.discardConversation(id: conversation.id)
         }
         chats.deleteAll()
@@ -263,6 +265,10 @@ final class AIChatCoordinator {
     }
 
     // MARK: - Titles
+
+    private func cancelNaming(id: UUID) {
+        naming.removeValue(forKey: id)?.cancel()
+    }
 
     /// Asked on the first send, again after an answer if that failed, and never over a rename.
     private func nameIfNeeded(_ chat: AIChatState) {
@@ -326,37 +332,70 @@ final class AIChatCoordinator {
 
     // MARK: - Either surface
 
-    @discardableResult
-    func send(_ input: String, in chat: AIChatState) -> Bool {
-        guard settings.aiEnabled else { return false }
+    // Both paths resolve the explicitly selected route against `settings` BEFORE constructing a provider.
+    // Injecting the factory here lets tests verify that refusal does not touch the network,
+    // local provider, tools or a Keychain, without creating an AppCore.
+    private static func withRoute(
+        _ chat: AIChatState, settings: AISettingsStore,
+        provider: (AIModelSelection) throws -> any AIProvider,
+        perform: (any AIProvider, AIModelSelection) -> Bool
+    ) -> Bool {
         do {
-            let address = MCPComposerAddress.parse(input, slugs: core.mcpCoordinator.slugs)
-            let sent = chat.send(
-                address.rest, using: try provider(for: chat, scopedTo: address.slug),
-                model: model(for: chat), webSearch: webSearch(for: chat),
-                instructions: instructions(for: chat), contextBudget: contextBudget(for: chat),
-                toolScope: address.slug)
-            // Named while the answer streams, so the sidebar has a title before the reply ends.
-            if sent { nameIfNeeded(chat) }
-            return sent
+            guard let model = model(for: chat, settings: settings) else {
+                throw AIProviderError.unavailable(
+                    chat.session.messages.isEmpty
+                        ? String(localized: "Choose an available model for this chat.")
+                        : String(localized: "Choose a model to continue. The selected provider will receive the conversation history."))
+            }
+            return perform(try provider(model), model)
         } catch {
             chat.report(error.localizedDescription)
             return false
         }
     }
 
-    /// The same question, asked of whichever model is selected now, of the server it named.
+    static func send(
+        _ input: String, in chat: AIChatState, settings: AISettingsStore,
+        provider: (AIModelSelection) throws -> any AIProvider, webSearch: Bool = false,
+        instructions: String? = nil, contextBudget: Int = ChatSession.defaultTextBudget,
+        toolScope: String? = nil
+    ) -> Bool {
+        withRoute(chat, settings: settings, provider: provider) { route, selection in
+            chat.send(input, using: route, model: selection, webSearch: webSearch,
+                instructions: instructions, contextBudget: contextBudget, toolScope: toolScope)
+        }
+    }
+
+    @discardableResult
+    func send(_ input: String, in chat: AIChatState) -> Bool {
+        guard settings.aiEnabled else { return false }
+        let address = MCPComposerAddress.parse(input, slugs: core.mcpCoordinator.slugs)
+        let sent = Self.send(address.rest, in: chat, settings: core.aiSettings,
+            provider: { _ in try provider(for: chat, scopedTo: address.slug) },
+            webSearch: webSearch(for: chat), instructions: instructions(for: chat),
+            contextBudget: contextBudget(for: chat), toolScope: address.slug)
+        if sent { nameIfNeeded(chat) }
+        return sent
+    }
+
+    static func regenerate(
+        in chat: AIChatState, settings: AISettingsStore,
+        provider: (AIModelSelection) throws -> any AIProvider,
+        webSearch: Bool = false, instructions: String? = nil, contextBudget: Int = ChatSession.defaultTextBudget
+    ) -> Bool {
+        withRoute(chat, settings: settings, provider: provider) { route, selection in
+            chat.regenerate(using: route, model: selection, webSearch: webSearch,
+                instructions: instructions, contextBudget: contextBudget)
+        }
+    }
+
     func regenerate(in chat: AIChatState) {
         guard settings.aiEnabled else { return }
         let scope = chat.session.messages.last { $0.role == .user }?.toolScope
-        do {
-            chat.regenerate(
-                using: try provider(for: chat, scopedTo: scope),
-                model: model(for: chat), webSearch: webSearch(for: chat),
-                instructions: instructions(for: chat), contextBudget: contextBudget(for: chat))
-        } catch {
-            chat.report(error.localizedDescription)
-        }
+        _ = Self.regenerate(in: chat, settings: core.aiSettings,
+            provider: { _ in try provider(for: chat, scopedTo: scope) },
+            webSearch: webSearch(for: chat), instructions: instructions(for: chat),
+            contextBudget: contextBudget(for: chat))
     }
 
     private func webSearch(for chat: AIChatState) -> Bool {
@@ -447,6 +486,9 @@ final class AIChatCoordinator {
 
     func stopResponse(in chat: AIChatState) {
         chat.cancel()
+        if chat.session.messages.filter({ $0.role == .user }).count <= 1 {
+            cancelNaming(id: chat.session.id)
+        }
     }
 
     func copyLastResponse(in chat: AIChatState) {
@@ -628,24 +670,43 @@ final class AIChatCoordinator {
             installedAI: core.installedAI)
     }
 
-    /// The chat's own model while it is still reachable; otherwise the default a new chat takes.
-    func model(for chat: AIChatState) -> AIModelSelection? {
-        if let own = chat.session.model, isReachable(own) { return own }
-        return core.aiSettings.defaultModel
+    /// Existing conversations require an explicit new selection if their route disappears.
+    /// This rule also applies to regeneration and background title generation.
+    static func resolvedModel(
+        for session: ChatSession, defaultModel: AIModelSelection?,
+        isReachable: (AIModelSelection) -> Bool
+    ) -> AIModelSelection? {
+        if let own = session.model { return isReachable(own) ? own : nil }
+        guard session.messages.isEmpty, let defaultModel, isReachable(defaultModel) else { return nil }
+        return defaultModel
     }
 
-    /// A route removed in Settings falls back to the default rather than failing the chat.
-    private func isReachable(_ selection: AIModelSelection) -> Bool {
+    static func model(for chat: AIChatState, settings: AISettingsStore) -> AIModelSelection? {
+        resolvedModel(for: chat.session, defaultModel: settings.defaultModel) {
+            isReachable($0, settings: settings)
+        }
+    }
+
+    func model(for chat: AIChatState) -> AIModelSelection? {
+        Self.model(for: chat, settings: core.aiSettings)
+    }
+
+    static func isReachable(_ selection: AIModelSelection, settings: AISettingsStore) -> Bool {
         switch selection {
         case .appleIntelligence:
-            return true
+            return settings.isRouteEnabled(.appleIntelligence)
         case .api(let connection, let model, _):
-            return core.aiSettings.connection(id: connection)?.models.contains(model) == true
+            return settings.isRouteEnabled(.api(connection))
+                && settings.connection(id: connection)?.models.contains(model) == true
         case .codex, .claude, .grok, .openCode, .cursor:
             return selection.source.installedKind.map {
-                core.aiSettings.enabledInstalledProviders.contains($0)
+                settings.enabledInstalledProviders.contains($0)
             } ?? false
         }
+    }
+
+    private func isReachable(_ selection: AIModelSelection) -> Bool {
+        Self.isReachable(selection, settings: core.aiSettings)
     }
 
     private func provider(
@@ -653,7 +714,10 @@ final class AIChatCoordinator {
         toolSession: AIToolSession? = nil
     ) throws -> any AIProvider {
         guard let selection = model(for: chat) else {
-            throw AIProviderError.unavailable(String(localized: "Choose a default AI model in Settings."))
+            throw AIProviderError.unavailable(
+                chat.session.messages.isEmpty
+                    ? String(localized: "Choose an available model for this chat.")
+                    : String(localized: "Choose a model to continue. The selected provider will receive the conversation history."))
         }
         return try AIProviderFactory.make(
             selection: selection, settings: core.aiSettings,

@@ -59,6 +59,7 @@ extension WidgetCoordinator {
             return setup.tab == .widgets ? setup.status.detail : setup.tab.title
         }
         switch kind {
+        case .native(let tool): return nativeTitle(tool)
         case .extensionCommand: return title(for: kind)
         case .weather:
             if weatherFailed { return String(localized: "Retry") }
@@ -97,6 +98,7 @@ extension WidgetCoordinator {
                 setup.tab, revealing: kind == .flightTracker ? .section(.widgetsFlightTracker) : nil)
         }
         switch kind {
+        case .native(let tool): activateNative(tool)
         case .extensionCommand(let id):
             guard core.extensionCoordinator.widgetTarget(id) != nil else { return }
             core.extensionCoordinator.run(id)
@@ -232,6 +234,10 @@ extension WidgetCoordinator {
         }
         if source.setup == nil {
             switch kind {
+            case .native(let tool):
+                for item in nativeOptions(tool) {
+                    add(item.0, item.1, action: item.2)
+                }
             case .extensionCommand(let id):
                 let label =
                     extensionWidget(id)?.failed == true
@@ -290,6 +296,10 @@ extension WidgetCoordinator {
                     self.page(kind, by: 1)
                 }
             }
+        }
+        if settings.widgetLayout.pageCount > 1 {
+            add(String(localized: "Next Widget Page"), "rectangle.stack", section: true) { self.turnPage(1) }
+            add(String(localized: "Previous Widget Page"), "rectangle.stack") { self.turnPage(-1) }
         }
         add(CommandID.manageWidgets.name, CommandID.manageWidgets.sfSymbol, section: true) {
             self.showSettings()

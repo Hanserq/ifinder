@@ -7,19 +7,130 @@ enum SettingsFileSchema {
     static func bindings(
         settings: AppSettings, ai: AISettingsStore, quickActions: QuickActionSettingsStore,
         shortcuts: HotKeySettingsFile, launcher: LauncherSettingsFile,
-        windowManagement: WindowManagementSettingsFile
+        windowManagement: WindowManagementSettingsFile,
+        moodModes: MoodModeService? = nil
     ) -> [SettingsFileBinding] {
-        SettingsFileKey.allCases.map { key in
-            binding(
+        SettingsFileKey.allCases.compactMap { key in
+            if (key == .moodModes || key == .moodModeShortcuts), moodModes == nil {
+                return nil
+            }
+            return binding(
                 for: key, settings: settings, ai: ai, quickActions: quickActions,
-                shortcuts: shortcuts, launcher: launcher, windowManagement: windowManagement)
+                shortcuts: shortcuts, launcher: launcher, windowManagement: windowManagement,
+                moodModes: moodModes)
         }
+    }
+
+    static func moodModesBinding(
+        for key: SettingsFileKey, service: MoodModeService, shortcuts: HotKeySettingsFile
+    ) -> SettingsFileBinding {
+        SettingsFileBinding(
+            key,
+            read: {
+                .array(service.modes.map(json(for:)))
+            },
+            write: { json in
+                guard let items = json.items else { return [.invalidValue(key)] }
+                var issues: [SettingsFileIssue] = []
+                var decoded: [MoodMode] = []
+                var seen = Set<UUID>()
+                var hasNeutral = false
+                for (index, item) in items.enumerated() {
+                    guard let mode = moodMode(from: item, index: index, key: key, issues: &issues) else {
+                        continue
+                    }
+                    guard seen.insert(mode.id).inserted else {
+                        issues.append(.invalidEntry(key, String(localized: "duplicate mood mode “\(mode.name)”")))
+                        continue
+                    }
+                    if mode.isNeutral {
+                        guard !hasNeutral else {
+                            issues.append(.invalidEntry(key, String(localized: "extra neutral mood mode “\(mode.name)” skipped")))
+                            continue
+                        }
+                        hasNeutral = true
+                    }
+                    decoded.append(mode)
+                }
+                if decoded.isEmpty {
+                    if items.isEmpty {
+                        issues.append(.invalidValue(key))
+                    }
+                    return issues
+                }
+                service.replaceModes(decoded)
+                let live = Set(service.modes.map(\.id))
+                for id in shortcuts.hotKeys.boundMoodModeIDs where !live.contains(id) {
+                    shortcuts.hotKeys.setBinding(nil, for: .moodMode(id: id))
+                }
+                return issues
+            })
+    }
+
+    static func moodModeShortcutsBinding(
+        for key: SettingsFileKey, service: MoodModeService, shortcuts: HotKeySettingsFile
+    ) -> SettingsFileBinding {
+        SettingsFileBinding(
+            key,
+            read: {
+                let spelling = shortcuts.spelling
+                let members = service.modes
+                    .sorted { $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased() }
+                    .compactMap { mode -> SettingsFileJSON.Member? in
+                        guard let text = shortcuts.text(for: .moodMode(id: mode.id), spelling) else {
+                            return nil
+                        }
+                        return .init(key: mode.id.uuidString.lowercased(), value: .string(text))
+                    }
+                return .object(members)
+            },
+            write: { json in
+                guard let members = json.members else { return [.invalidValue(key)] }
+                var issues: [SettingsFileIssue] = []
+                var wantedByID: [UUID: String?] = Dictionary(
+                    uniqueKeysWithValues: shortcuts.hotKeys.boundMoodModeIDs.map { ($0, String?.none) })
+                let byID = Dictionary(
+                    uniqueKeysWithValues: service.modes.map { ($0.id, $0) })
+                for member in members {
+                    guard let id = UUID(uuidString: member.key) else {
+                        issues.append(.invalidEntry(key, String(localized: "“\(member.key)” isn’t a mood mode ID")))
+                        continue
+                    }
+                    let live = byID[id]
+                    switch member.value {
+                    case .null:
+                        if live != nil { wantedByID[id] = .some(nil) }
+                    case .string(let text):
+                        if live != nil {
+                            wantedByID[id] = text
+                        } else {
+                            issues.append(.invalidEntry(key, String(localized: "no mood mode has id “\(member.key)”")))
+                        }
+                    default:
+                        wantedByID.removeValue(forKey: id)
+                        issues.append(
+                            .invalidEntry(
+                                key,
+                                String(localized: "“\(member.key)” needs a shortcut in quotes, or null")))
+                    }
+                }
+                let wanted = wantedByID.keys
+                    .sorted { $0.uuidString.lowercased() < $1.uuidString.lowercased() }
+                    .compactMap { id -> HotKeySettingsFile.Wanted? in
+                        guard let text = wantedByID[id] else { return nil }
+                        let label = byID[id].map { String(localized: "mood mode “\($0.name)”") }
+                            ?? String(localized: "mood mode “\(id.uuidString.lowercased())”")
+                        return HotKeySettingsFile.Wanted(action: .moodMode(id: id), text: text, label: label)
+                    }
+                return issues + shortcuts.apply(wanted, key: key)
+            })
     }
 
     private static func binding(
         for key: SettingsFileKey, settings: AppSettings, ai: AISettingsStore,
         quickActions: QuickActionSettingsStore, shortcuts: HotKeySettingsFile,
-        launcher: LauncherSettingsFile, windowManagement: WindowManagementSettingsFile
+        launcher: LauncherSettingsFile, windowManagement: WindowManagementSettingsFile,
+        moodModes: MoodModeService?
     ) -> SettingsFileBinding {
         func bind<Root: AnyObject, Value: SettingsFileValue>(
             _ root: Root, _ path: ReferenceWritableKeyPath<Root, Value>,
@@ -66,6 +177,18 @@ enum SettingsFileSchema {
         case .systemSettings: return launcher.panesBinding(for: key)
         case .systemActionsEnabled: return launcher.kindBinding(for: key, kind: .systemAction)
         case .systemActions: return launcher.systemActionsBinding(for: key)
+        case .systemActionCommands: return launcher.commandsBinding(for: key, owner: .systemActions)
+        case .moodModes:
+            guard let moodModes else {
+                return SettingsFileBinding(key, read: { .array([]) }, write: { _ in [] })
+            }
+            return moodModesBinding(for: key, service: moodModes, shortcuts: shortcuts)
+        case .moodModeShortcuts:
+            guard let moodModes else {
+                return SettingsFileBinding(key, read: { .object([]) }, write: { _ in [] })
+            }
+            return moodModeShortcutsBinding(for: key, service: moodModes, shortcuts: shortcuts)
+        case .extensionCommands: return launcher.commandsBinding(for: key, owner: .extensions)
         case .builtInCommandsEnabled: return launcher.kindBinding(for: key, kind: .command)
         case .builtInCommands: return launcher.commandsBinding(for: key, owner: nil)
         case .customCommandsEnabled: return bind(settings, \.customCommandsEnabled)
@@ -182,6 +305,147 @@ enum SettingsFileSchema {
     private static func folder(_ path: String?) -> String?? {
         guard let path else { return .some(nil) }
         return AppPaths.isFolderPath(path) ? path : nil
+    }
+
+    private static func json(for mode: MoodMode) -> SettingsFileJSON {
+        .object([
+            "id": .string(mode.id.uuidString.lowercased()),
+            "name": .string(mode.name),
+            "symbol": .string(mode.symbol),
+            "tint": .string(mode.tintRaw),
+            "hideDesktopIcons": mode.hideDesktopIcons.map(SettingsFileJSON.bool) ?? .null,
+            "appearance": .string(mode.appearance.rawValue),
+            "muteMicrophone": mode.muteMicrophone.map(SettingsFileJSON.bool) ?? .null,
+            "keepAwakeMinutes": mode.keepAwakeMinutes.map { .number(Double($0)) } ?? .null,
+            "lockPrivateVault": .bool(mode.lockPrivateVault),
+            "distractionAction": .string(mode.distractionAction.rawValue),
+            "distractionBundleIDs": .array(mode.distractionBundleIDs.map(SettingsFileJSON.string)),
+            "focusShortcutName": mode.focusShortcutName.map(SettingsFileJSON.string) ?? .null,
+            "isBuiltIn": .bool(mode.isBuiltIn),
+            "isNeutral": .bool(mode.isNeutral)
+        ])
+    }
+
+    private static func moodMode(
+        from json: SettingsFileJSON, index: Int, key: SettingsFileKey,
+        issues: inout [SettingsFileIssue]
+    ) -> MoodMode? {
+        guard let name = json["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !name.isEmpty
+        else {
+            issues.append(.invalidEntry(key, String(localized: "mood mode \(index + 1) needs a “name”")))
+            return nil
+        }
+        let label = String(localized: "mood mode “\(name)”")
+        let id: UUID
+        if let rawID = json["id"] {
+            guard let parsed = rawID.string.flatMap(UUID.init(uuidString:)) else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “id” isn’t a UUID")))
+                return nil
+            }
+            id = parsed
+        } else {
+            id = SettingsFileIdentity.uuid(for: "mood-mode:" + name.lowercased())
+        }
+        let symbol = json["symbol"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "sparkles"
+        let tintRaw = json["tint"]?.string ?? "indigo"
+
+        var hideDesktopIcons: Bool?
+        if let value = json["hideDesktopIcons"], value != .null {
+            guard let flag = value.bool else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “hideDesktopIcons” must be true, false, or null")))
+                return nil
+            }
+            hideDesktopIcons = flag
+        }
+
+        var appearance: MoodAppearance = .keep
+        if let value = json["appearance"] {
+            guard let parsed = value.string.flatMap(MoodAppearance.init(rawValue:)) else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): invalid “appearance”")))
+                return nil
+            }
+            appearance = parsed
+        }
+
+        var muteMicrophone: Bool?
+        if let value = json["muteMicrophone"], value != .null {
+            guard let flag = value.bool else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “muteMicrophone” must be true, false, or null")))
+                return nil
+            }
+            muteMicrophone = flag
+        }
+
+        var keepAwakeMinutes: Int?
+        if let value = json["keepAwakeMinutes"], value != .null {
+            guard let minutes = value.int else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “keepAwakeMinutes” must be a whole number or null")))
+                return nil
+            }
+            keepAwakeMinutes = min(480, max(0, minutes))
+        }
+
+        var lockPrivateVault = false
+        if let value = json["lockPrivateVault"] {
+            guard let flag = value.bool else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “lockPrivateVault” must be true or false")))
+                return nil
+            }
+            lockPrivateVault = flag
+        }
+
+        var distractionAction: MoodDistractionAction = .none
+        if let value = json["distractionAction"] {
+            guard let parsed = value.string.flatMap(MoodDistractionAction.init(rawValue:)) else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): invalid “distractionAction”")))
+                return nil
+            }
+            distractionAction = parsed
+        }
+
+        var distractionBundleIDs: [String] = []
+        if let value = json["distractionBundleIDs"] {
+            guard let bundleIDs = [String](settingsJSON: value) else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “distractionBundleIDs” must be strings")))
+                return nil
+            }
+            distractionBundleIDs = MoodMode.sanitizedBundleIDs(bundleIDs)
+        }
+
+        var focusShortcutName: String?
+        if let value = json["focusShortcutName"], value != .null {
+            guard let rawShortcut = value.string else {
+                issues.append(.invalidEntry(key, String(localized: "\(label): “focusShortcutName” must be a string or null")))
+                return nil
+            }
+            let trimmed = rawShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard let sanitized = MoodMode.sanitizedShortcutName(trimmed) else {
+                    issues.append(.invalidEntry(key, String(localized: "\(label): invalid “focusShortcutName”")))
+                    return nil
+                }
+                focusShortcutName = sanitized
+            }
+        }
+
+        let isBuiltIn = json["isBuiltIn"]?.bool ?? false
+        let isNeutral = json["isNeutral"]?.bool ?? false
+        return MoodMode(
+            id: id,
+            name: name,
+            symbol: symbol.isEmpty ? "sparkles" : symbol,
+            tint: MoodMode.iconTint(for: tintRaw),
+            hideDesktopIcons: hideDesktopIcons,
+            appearance: appearance,
+            muteMicrophone: muteMicrophone,
+            keepAwakeMinutes: keepAwakeMinutes,
+            lockPrivateVault: lockPrivateVault,
+            distractionAction: distractionAction,
+            distractionBundleIDs: distractionBundleIDs,
+            focusShortcutName: focusShortcutName,
+            isBuiltIn: isBuiltIn,
+            isNeutral: isNeutral)
     }
 }
 
